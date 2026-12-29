@@ -209,6 +209,8 @@ if opt_custom_modes
   pc_build = pc_build + ', custom modes'
 endif
 
+subdir('meson/fast')
+
 rtcd_support = []
 # With GCC, Clang, ICC, etc, we differentiate between 'may support this SIMD'
 # and 'presume we have this SIMD' by checking whether the SIMD / intrinsics can
@@ -394,7 +396,7 @@ have_neon_intr = false
 have_dotprod_intr = false
 
 intrinsics_support = []
-if not opt_intrinsics.disabled()
+if fast_target == 'none' and not opt_intrinsics.disabled()
   if host_cpu_family in ['arm', 'aarch64']
     # Check for ARMv7/AArch64 neon intrinsics
     intrin_check = '''
@@ -631,7 +633,7 @@ endif
 # Check whether we require intrinsics and we support intrinsics on this arch,
 # but none were detected. Can happen because of incorrect compiler flags, such
 # as missing -mfloat-abi=softfp on ARM32 softfp architectures.
-if opt_intrinsics.enabled() and intrinsics_support.length() == 0
+if fast_target == 'none' and opt_intrinsics.enabled() and intrinsics_support.length() == 0
   error('intrinsics option was enabled, but none were detected')
 endif
 
@@ -643,7 +645,7 @@ else
   else
     if intrinsics_support.length() == 0
       rtcd_support = 'none'
-      if opt_rtcd.enabled()
+      if fast_target == 'none' and opt_rtcd.enabled()
         error('rtcd option is enabled, but no support for intrinsics or assembly is available')
       endif
     else
@@ -658,6 +660,7 @@ mk_files = [
   'silk_headers.mk', 'silk_sources.mk',
   'celt_sources.mk', 'celt_headers.mk',
   'lpcnet_headers.mk', 'lpcnet_sources.mk',
+  'fast_sources.mk',
 ]
 lines = run_command('meson/read-sources-list.py', mk_files, check: true).stdout().strip().split('\n')
 sources = {}
@@ -672,6 +675,7 @@ subdir('include')
 subdir('celt')
 subdir('silk')
 subdir('dnn')
+subdir('celt/x86')
 subdir('src')
 
 configure_file(output: 'config.h', configuration: opus_conf)

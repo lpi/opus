@@ -2,6 +2,7 @@
 option('fixed-point', type : 'boolean', value : false, description : 'Compile without floating point (for machines without a fast enough FPU')
 option('fixed-point-debug', type : 'boolean', value : false, description : 'Debug fixed-point implementation')
 option('float-api', type : 'boolean', value : true, description : 'Compile with or without the floating point API (for machines with no float library')
+option('fast', type : 'boolean', value : true, description : 'Fast kernels of this fork, where they cover the target')
 option('float-approx', type : 'boolean', value : false, description : 'Enable fast approximations for floating point (not supported on all platforms)')
 option('rtcd', type : 'feature', value : 'auto', description : 'Run-time CPU capabilities detection')
 option('asm', type : 'feature', value : 'auto', description : 'Assembly optimizations for ARM (fixed-point)')

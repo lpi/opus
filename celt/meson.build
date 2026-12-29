@@ -47,7 +47,11 @@ if host_cpu_family in ['arm', 'aarch64'] and have_arm_intrinsics_or_asm
   endif
 endif
 
-celt_c_args = []
+if fast_target == 'arm64'
+  celt_sources += sources['FAST_CELT_SOURCES_ARM64']
+endif
+
+celt_c_args = fast_lib_args
 if host_system == 'windows'
   celt_c_args += ['-DDLL_EXPORT']
 endif

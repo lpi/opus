@@ -55,7 +55,11 @@ foreach intr_name : ['sse4_1', 'avx2', 'neon_intr']
       install: false)
 endforeach
 
-silk_c_args = []
+if fast_target == 'arm64'
+  silk_sources += sources['FAST_SILK_SOURCES_ARM64']
+endif
+
+silk_c_args = fast_lib_args
 if host_machine.system() == 'windows'
   silk_c_args += ['-DDLL_EXPORT']
 endif

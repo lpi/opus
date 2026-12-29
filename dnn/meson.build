@@ -49,7 +49,14 @@ foreach intr_name : ['sse2', 'sse4_1', 'avx2', 'neon_intr', 'dotprod_intr']
       install: false)
 endforeach
 
-dnn_c_args = []
+if fast_target == 'arm64'
+  dnn_static_libs += static_library('dnn_fast_dotprod', sources['FAST_DNN_SOURCES_ARM64_DOTPROD'],
+      c_args: fast_dotprod_args,
+      include_directories: dnn_includes,
+      install: false)
+endif
+
+dnn_c_args = fast_lib_args
 if host_machine.system() == 'windows'
   dnn_c_args += ['-DDLL_EXPORT']
 endif

@@ -6,7 +6,7 @@ if not disable_float_api
   opus_sources += opus_sources_float
 endif
 
-opus_lib_c_args = []
+opus_lib_c_args = fast_lib_args
 if host_machine.system() == 'windows'
   opus_lib_c_args += ['-DDLL_EXPORT']
 endif
@@ -17,7 +17,7 @@ opus_lib = library('opus',
   darwin_versions: macosversion,
   c_args: opus_lib_c_args,
   include_directories: opus_includes,
-  link_whole: [celt_lib, silk_lib, dnn_lib],
+  link_whole: [celt_lib, silk_lib, dnn_lib, fast_libs],
   dependencies: libm,
   install: true)
 

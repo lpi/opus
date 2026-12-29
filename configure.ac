@@ -266,6 +266,8 @@ AC_ARG_ENABLE([intrinsics],
     [AS_HELP_STRING([--disable-intrinsics], [disable intrinsics optimizations])],,
     [enable_intrinsics=yes])
 
+OPUS_FAST_KERNELS
+
 rtcd_support=no
 cpu_arm=no
 cpu_x86=no
@@ -1036,6 +1038,7 @@ AC_MSG_NOTICE([
       External Assembly Optimizations: ${asm_optimization}
       Intrinsics Optimizations: ...... ${intrinsics_support}
       Run-time CPU detection: ........ ${rtcd_support}
+      Fast kernels: .................. ${opus_fast_result}
       Custom modes: .................. ${enable_custom_modes}
       PFA support: ................... ${enable_pfa}
       Max ambisonics order: .......... ${enable_ambisonics_max_order}

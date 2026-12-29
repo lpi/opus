@@ -11,12 +11,13 @@ DIST_SUBDIRS = doc
 
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/celt -I$(top_srcdir)/silk \
               -I$(top_srcdir)/silk/float -I$(top_srcdir)/silk/fixed \
-              -I$(top_srcdir)/dnn
+              -I$(top_srcdir)/dnn $(FAST_CPPFLAGS) $(FAST_LIB_FLAGS)
 
 include celt_sources.mk
 include lpcnet_sources.mk
 include silk_sources.mk
 include opus_sources.mk
+include fast_sources.mk
 
 LPCNET_SOURCES =
 if ENABLE_DNN
@@ -55,6 +56,13 @@ else
 OPUS_SOURCES += $(OPUS_SOURCES_FLOAT)
 endif
 
+if FAST_ARM64
+CELT_SOURCES += $(FAST_CELT_SOURCES_ARM64)
+SILK_SOURCES += $(FAST_SILK_SOURCES_ARM64)
+if ENABLE_DNN
+LPCNET_SOURCES += $(FAST_DNN_SOURCES_ARM64_DOTPROD)
+endif
+endif
 if CPU_X86
 if HAVE_RTCD
 CELT_SOURCES += $(CELT_SOURCES_X86_RTCD)
@@ -126,6 +134,7 @@ include celt_headers.mk
 include lpcnet_headers.mk
 include silk_headers.mk
 include opus_headers.mk
+include fast_headers.mk
 
 LPCNET_HEAD =
 if ENABLE_DNN
@@ -151,9 +160,13 @@ if OPUS_ARM_EXTERNAL_ASM
 libopus_la_LIBADD += libarmasm.la
 endif
 
+if FAST_X86
+libopus_la_LIBADD += $(FAST_X86_LIBADD)
+endif
+
 pkginclude_HEADERS = include/opus.h include/opus_multistream.h include/opus_types.h include/opus_defines.h include/opus_projection.h
 
-noinst_HEADERS = $(OPUS_HEAD) $(SILK_HEAD) $(CELT_HEAD) $(LPCNET_HEAD)
+noinst_HEADERS = $(OPUS_HEAD) $(SILK_HEAD) $(CELT_HEAD) $(LPCNET_HEAD) $(FAST_HEAD)
 
 if EXTRA_PROGRAMS
 noinst_PROGRAMS = celt/tests/test_unit_cwrs32 \
@@ -252,6 +265,11 @@ tests_test_opus_projection_SOURCES = tests/test_opus_projection.c tests/test_opu
 tests_test_opus_projection_LDADD = $(OPUS_OBJ) $(SILK_OBJ) $(LPCNET_OBJ) $(CELT_OBJ) $(LIBM)
 if OPUS_ARM_EXTERNAL_ASM
 tests_test_opus_projection_LDADD += libarmasm.la
+endif
+
+if FAST_X86
+tests_test_opus_extensions_LDADD += $(FAST_X86_LIBADD)
+tests_test_opus_projection_LDADD += $(FAST_X86_LIBADD)
 endif
 
 silk_tests_test_unit_LPC_inv_pred_gain_SOURCES = silk/tests/test_unit_LPC_inv_pred_gain.c
@@ -354,6 +372,7 @@ endif
 
 
 EXTRA_DIST = opus.pc.in \
+             celt/x86/opus_x86_gen.py \
              scripts/osce/run_osce_tests.py \
              scripts/osce/README.md \
              scripts/osce/requirements.txt \
@@ -366,6 +385,7 @@ EXTRA_DIST = opus.pc.in \
              cmake/OpusBuildtype.cmake \
              cmake/OpusConfig.cmake \
              cmake/OpusConfig.cmake.in \
+             cmake/OpusFast.cmake \
              cmake/OpusFunctions.cmake \
              cmake/OpusPackageVersion.cmake \
              cmake/OpusSources.cmake \
@@ -382,6 +402,9 @@ EXTRA_DIST = opus.pc.in \
              meson_options.txt \
              include/meson.build \
              celt/meson.build \
+             celt/x86/meson.build \
+             $(FAST_SOURCES_X86_DISPATCH) \
+             meson/fast/meson.build \
              celt/tests/meson.build \
              dnn/meson.build \
              dnn/README.md \
@@ -530,4 +553,14 @@ endif
 if HAVE_ARM_DOTPROD
 ARM_DOTPROD_OBJ = $(DNN_SOURCES_DOTPROD:.c=.lo)
 $(ARM_DOTPROD_OBJ): CFLAGS += $(ARM_DOTPROD_INTR_CFLAGS)
+endif
+
+if FAST_ARM64
+$(libopus_la_OBJECTS): CFLAGS += $(FAST_ARM64_CFLAGS)
+FAST_ARM64_DOTPROD_OBJ = $(FAST_DNN_SOURCES_ARM64_DOTPROD:.c=.lo)
+$(FAST_ARM64_DOTPROD_OBJ): CFLAGS += -march=armv8.2-a+dotprod
+endif
+
+if FAST_X86
+include fast.mk
 endif

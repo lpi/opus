@@ -23,6 +23,7 @@ endif()
 
 include(OpusConfig)
 include(OpusSources)
+include(OpusFast)
 include(GNUInstallDirs)
 include(CMakeDependentOption)
 include(FeatureSummary)
@@ -186,6 +187,8 @@ if(NOT MSVC)
                          OFF)
   add_feature_info(OPUS_FORTIFY_SOURCE OPUS_FORTIFY_SOURCE ${OPUS_FORTIFY_SOURCE_HELP_STR})
 endif()
+
+opus_fast_detect()
 
 if(MINGW AND (OPUS_FORTIFY_SOURCE OR OPUS_STACK_PROTECTOR))
   # ssp lib is needed for security features for MINGW
@@ -623,6 +626,8 @@ target_compile_definitions(opus
                            $<$<BOOL:${HAVE_LRINT}>:HAVE_LRINT>
                            $<$<BOOL:${HAVE_LRINTF}>:HAVE_LRINTF>
                            $<$<BOOL:${HAVE_ELF_AUX_INFO}>:HAVE_ELF_AUX_INFO>)
+
+opus_fast_add_kernels()
 
 if(OPUS_BUILD_FRAMEWORK)
   set_target_properties(opus PROPERTIES
