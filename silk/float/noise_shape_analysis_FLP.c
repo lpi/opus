@@ -31,6 +31,17 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main_FLP.h"
 #include "tuning_parameters.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/energy_FLP_neon.h"
+#define ENERGY_TO_FLOAT( x, n ) energy_to_float( x, n, 1.0 )
+#else
+#ifdef OPUS_FAST
+#define ENERGY_TO_FLOAT( x, n ) ( (silk_float)silk_energy_FLP( x, n ) )
+#endif
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/inner_products_avx2.h"
+#endif
 
 /* Compute gain to make warped filter coefficients have a zero mean log frequency response on a   */
 /* non-warped frequency scale. (So that it can be implemented with a minimum-phase monic filter.) */
@@ -143,6 +154,12 @@ static OPUS_INLINE void limit_coefs(
     silk_assert( 0 );
 }
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/noise_shape_analysis_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/noise_shape_analysis_avx2.h"
+#endif
+
 /* Compute noise shaping coefficients and initial gain values */
 void silk_noise_shape_analysis_FLP(
     silk_encoder_state_FLP          *psEnc,                             /* I/O  Encoder state FLP                           */
@@ -203,8 +220,25 @@ void silk_noise_shape_analysis_FLP(
         log_energy_prev  = 0.0f;
         pitch_res_ptr = pitch_res;
         nSegs = silk_SMULBB( SUB_FRAME_LENGTH_MS, psEnc->sCmn.nb_subfr ) / 2;
+#ifdef OPUS_X86_COPY_AVX2
+        double seg_nrg[ 4 ];
+#endif
         for( k = 0; k < nSegs; k++ ) {
+#ifdef OPUS_X86_COPY_AVX2 /* four segments at once; there are five or ten, the last one or two are taken twice */
+            if( ( k & 3 ) == 0 ) {
+                const opus_int last = nSegs - 1 - k;
+                const silk_float *const block[ 4 ] = { pitch_res_ptr, pitch_res_ptr + silk_min_int( 1, last ) * nSamples,
+                    pitch_res_ptr + silk_min_int( 2, last ) * nSamples, pitch_res_ptr + silk_min_int( 3, last ) * nSamples };
+                ip_energy4( seg_nrg, block, nSamples );
+            }
+            nrg = ( silk_float )nSamples + ( silk_float )seg_nrg[ k & 3 ];
+#else
+#ifdef OPUS_FAST
+            nrg = ( silk_float )nSamples + ENERGY_TO_FLOAT( pitch_res_ptr, nSamples );
+#else
             nrg = ( silk_float )nSamples + ( silk_float )silk_energy_FLP( pitch_res_ptr, nSamples );
+#endif
+#endif
             log_energy = silk_log2( nrg );
             if( k > 0 ) {
                 energy_variation += silk_abs_float( log_energy - log_energy_prev );
@@ -234,7 +268,27 @@ void silk_noise_shape_analysis_FLP(
     /********************************************/
     /* Compute noise shaping AR coefs and gains */
     /********************************************/
+#ifdef OPUS_FAST
+    k = 0;
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* all four subframes at once */
+    if( psEnc->sCmn.nb_subfr == 4 && psEnc->sCmn.warping_Q16 > 0 && ( psEnc->sCmn.shapingLPCOrder & 3 ) == 0 ) {
+        shape_analysis_neon( psEncCtrl->AR, psEncCtrl->Gains, x_ptr, psEnc->sCmn.subfr_length, psEnc->sCmn.shapeWinLength,
+            psEnc->sCmn.fs_kHz * 3, psEnc->sCmn.shapingLPCOrder, warping, BWExp, 3.999f );
+        k = 4;
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* all four subframes at once */
+    if( psEnc->sCmn.nb_subfr == 4 && psEnc->sCmn.warping_Q16 > 0 && ( psEnc->sCmn.shapingLPCOrder & 3 ) == 0 ) {
+        shape_analysis_avx2( psEncCtrl->AR, psEncCtrl->Gains, x_ptr, psEnc->sCmn.subfr_length, psEnc->sCmn.shapeWinLength,
+            psEnc->sCmn.fs_kHz * 3, psEnc->sCmn.shapingLPCOrder, warping, BWExp, 3.999f );
+        k = 4;
+    }
+#endif
+    for( ; k < psEnc->sCmn.nb_subfr; k++ ) {
+#else
     for( k = 0; k < psEnc->sCmn.nb_subfr; k++ ) {
+#endif
         /* Apply window: sine slope followed by flat part followed by cosine slope */
         opus_int shift, slope_part, flat_part;
         flat_part = psEnc->sCmn.fs_kHz * 3;

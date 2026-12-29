@@ -39,6 +39,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #define SILK_MAX_ORDER_LPC          16
 #define FIND_LPC_COND_FAC           1e-5f
 
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/burg_neon.h"
+#endif
+
 /* sum of squares of a silk_float array, with result as double */
 static double silk_energy_FLP(
     const float    *data,
@@ -110,9 +114,20 @@ float silk_burg_analysis(              /* O    returns residual energy          
     double           C_first_row[ SILK_MAX_ORDER_LPC ], C_last_row[ SILK_MAX_ORDER_LPC ];
     double           CAf[ SILK_MAX_ORDER_LPC + 1 ], CAb[ SILK_MAX_ORDER_LPC + 1 ];
     double           Af[ SILK_MAX_ORDER_LPC ];
+#ifdef OPUS_ARM_NEON_EXACT
+    const int   use_neon = nb_subfr == 1 && D == 16 && subfr_length > 16;
+    double      xd[ MAX_FRAME_SIZE + 1 ], c[ 17 ];
+#endif
 
     celt_assert( subfr_length * nb_subfr <= MAX_FRAME_SIZE );
 
+#ifdef OPUS_ARM_NEON_EXACT /* what freq.c asks for */
+    if( use_neon ) {
+        burg_correlation_neon( c, xd, x, subfr_length );
+        C0 = c[ 0 ];
+        memcpy( C_first_row, &c[ 1 ], SILK_MAX_ORDER_LPC * sizeof( double ) );
+    } else {
+#endif
     /* Compute autocorrelations, added over subframes */
     C0 = silk_energy_FLP( x, nb_subfr * subfr_length );
     memset( C_first_row, 0, SILK_MAX_ORDER_LPC * sizeof( double ) );
@@ -122,12 +137,21 @@ float silk_burg_analysis(              /* O    returns residual energy          
             C_first_row[ n - 1 ] += silk_inner_product_FLP( x_ptr, x_ptr + n, subfr_length - n );
         }
     }
+#ifdef OPUS_ARM_NEON_EXACT
+    }
+#endif
     memcpy( C_last_row, C_first_row, SILK_MAX_ORDER_LPC * sizeof( double ) );
 
     /* Initialize */
     CAb[ 0 ] = CAf[ 0 ] = C0 + FIND_LPC_COND_FAC * C0 + 1e-9f;
     invGain = 1.0f;
     reached_max_gain = 0;
+#ifdef OPUS_FAST
+#ifdef BURG_NEON_RECURSION
+    if( use_neon ) reached_max_gain = burg_recursion_neon( Af, CAf, &invGain, x, xd, c, CAf[ 0 ], minInvGain, subfr_length );
+    else
+#endif
+#endif
     for( n = 0; n < D; n++ ) {
         /* Update first row of correlation matrix (without first element) */
         /* Update last row of correlation matrix (without last element, stored in reversed order) */

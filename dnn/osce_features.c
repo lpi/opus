@@ -44,6 +44,11 @@
 #include "os_support.h"
 #include "osce.h"
 #include "freq.h"
+#if defined(OPUS_ARM_NEON_EXACT) && !defined(FIXED_POINT)
+#include "arm/osce_features_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/osce_features_avx2.h"
+#endif
 
 
 #if defined(WRITE_FEATURES) || defined(DEBUG_PRING)
@@ -180,6 +185,196 @@ static float osce_window[OSCE_SPEC_WINDOW_SIZE] = {
      0.044164277127f,     0.034354408400f,     0.024541228523f,     0.014725683311f,     0.004908718808f
 };
 
+#ifdef OPUS_FAST
+#if !defined(OSCE_BANDS_NEON) || defined(ENABLE_OSCE_BWE)
+static void apply_filterbank(float *x_out, float *x_in, const int *center_bins, const float* band_weights, int num_bands)
+{
+    int b, i;
+    float frac;
+
+    celt_assert(x_in != x_out);
+
+    x_out[0] = 0;
+    for (b = 0; b < num_bands - 1; b++)
+    {
+        x_out[b+1] = 0;
+        for (i = center_bins[b]; i < center_bins[b+1]; i++)
+        {
+            frac = (float) (center_bins[b+1] - i) / (center_bins[b+1] - center_bins[b]);
+            x_out[b]   += band_weights[b] * frac * x_in[i];
+            x_out[b+1] += band_weights[b+1] * (1 - frac) * x_in[i];
+
+        }
+    }
+    x_out[num_bands - 1] += band_weights[num_bands - 1] * x_in[center_bins[num_bands - 1]];
+#ifdef DEBUG_PRINT
+    for (b = 0; b < num_bands; b++)
+    {
+        printf("band[%d]: %f\n", b, x_out[b]);
+    }
+#endif
+}
+
+
+#endif
+
+#if !defined(OSCE_BANDS_NEON)
+static void mag_spec_320_onesided(float *out, float *in)
+{
+    celt_assert(OSCE_SPEC_WINDOW_SIZE == 320);
+    kiss_fft_cpx buffer[OSCE_SPEC_WINDOW_SIZE];
+    int k;
+    forward_transform(buffer, in);
+
+    for (k = 0; k < OSCE_SPEC_NUM_FREQS; k++)
+    {
+        out[k] = OSCE_SPEC_WINDOW_SIZE * sqrt(buffer[k].r * buffer[k].r + buffer[k].i * buffer[k].i);
+#ifdef DEBUG_PRINT
+        printf("magspec[%d]: %f\n", k, out[k]);
+#endif
+    }
+}
+
+
+static void calculate_log_spectrum_from_lpc(float *spec, opus_int16 *a_q12, int lpc_order)
+{
+#if defined(OSCE_FEATURES_NEON_H)
+    /* same bits, see there */
+    float a[17] = {1}, mag[OSCE_MAG_SIZE];
+    int i;
+    celt_assert(lpc_order <= 16);
+    for (i = 0; i < lpc_order; i++) a[i+1] = - (float)a_q12[i] / (1U << 12);
+    osce_inv_mag_lpc_neon(mag, a);
+    apply_filterbank(spec, mag, center_bins_clean, band_weights_clean, OSCE_CLEAN_SPEC_NUM_BANDS);
+    osce_log_spec_neon(spec, OSCE_CLEAN_SPEC_NUM_BANDS, 0.3f);
+#elif defined(OPUS_X86_COPY_AVX2)
+    float a[17] = {1}, mag[OSCE_MAG_SIZE];
+    int i;
+    celt_assert(lpc_order <= 16);
+    for (i = 0; i < lpc_order; i++) a[i+1] = - (float)a_q12[i] / (1U << 12);
+    osce_inv_mag_lpc_avx2(mag, a);
+    osce_clean_bands_avx2(spec, mag);
+    osce_log_spec_avx2(spec, OSCE_CLEAN_SPEC_NUM_BANDS, 0.3f);
+#else
+    float buffer[OSCE_SPEC_WINDOW_SIZE] = {0};
+    int i;
+
+    /* zero expansion */
+    buffer[0] = 1;
+    for (i = 0; i < lpc_order; i++)
+    {
+        buffer[i+1] = - (float)a_q12[i] / (1U << 12);
+    }
+
+    /* calculate and invert magnitude spectrum */
+    mag_spec_320_onesided(buffer, buffer);
+
+    for (i = 0; i < OSCE_SPEC_NUM_FREQS; i++)
+    {
+        buffer[i] = 1.f / (buffer[i] + 1e-9f);
+    }
+
+    /* apply filterbank */
+    apply_filterbank(spec, buffer, center_bins_clean, band_weights_clean, OSCE_CLEAN_SPEC_NUM_BANDS);
+
+    /* log and scaling */
+    for (i = 0; i < OSCE_CLEAN_SPEC_NUM_BANDS; i++)
+    {
+        spec[i] = 0.3f * log(spec[i] + 1e-9f);
+    }
+#endif
+}
+
+static void calculate_cepstrum(float *cepstrum, float *signal)
+{
+    float buffer[OSCE_SPEC_WINDOW_SIZE];
+    float *spec = &buffer[OSCE_SPEC_NUM_FREQS + 3];
+    int n;
+
+    celt_assert(cepstrum != signal);
+
+#if defined(OSCE_FEATURES_NEON_H)
+    /* same bits, see there */
+    (void) n;
+    osce_mag_spec_neon(buffer, signal, osce_window);
+    spec = &buffer[OSCE_MAG_SIZE];
+    apply_filterbank(spec, buffer, center_bins_noisy, band_weights_noisy, OSCE_NOISY_SPEC_NUM_BANDS);
+    spec[18] = spec[19] = 1;
+    osce_log_spec_neon(spec, OSCE_NOISY_SPEC_NUM_BANDS, 1);
+#elif defined(OPUS_X86_COPY_AVX2) /* same bits, see there */
+    spec = &buffer[OSCE_MAG_SIZE];
+    osce_mag_spec_avx2(buffer, signal, osce_window);
+    osce_noisy_bands_avx2(spec, buffer);
+    for (n = OSCE_NOISY_SPEC_NUM_BANDS; n < 24; n++) spec[n] = 1;
+    osce_log_spec_avx2(spec, OSCE_NOISY_SPEC_NUM_BANDS, 1);
+#else
+    for (n = 0; n < OSCE_SPEC_WINDOW_SIZE; n++)
+    {
+        buffer[n] = osce_window[n] * signal[n];
+    }
+
+    /* calculate magnitude spectrum */
+    mag_spec_320_onesided(buffer, buffer);
+
+    /* accumulate bands */
+    apply_filterbank(spec, buffer, center_bins_noisy, band_weights_noisy, OSCE_NOISY_SPEC_NUM_BANDS);
+
+    /* log domain conversion */
+    for (n = 0; n < OSCE_NOISY_SPEC_NUM_BANDS; n++)
+    {
+        spec[n] = log(spec[n] + 1e-9f);
+#ifdef DEBUG_PRINT
+        printf("logspec[%d]: %f\n", n, spec[n]);
+#endif
+    }
+#endif
+
+    /* DCT-II (orthonormal) */
+    celt_assert(OSCE_NOISY_SPEC_NUM_BANDS == NB_BANDS);
+    dct(cepstrum, spec);
+}
+#else
+/* the two functions above for the whole frame, and log(gain + 1e-9f): all logarithms in one pass, same bits (see osce_features_neon.h).
+ * clean, cepstrum: for the first and the third subframe. signal: 160 samples before the first. */
+static void osce_spectra_neon(float clean[2][OSCE_CLEAN_SPEC_NUM_BANDS], float cepstrum[2][OSCE_NOISY_SPEC_NUM_BANDS], float *log_gains,
+    const silk_decoder_control *psDecCtrl, int lpc_order, const float *signal, int num_subframes)
+{
+    float mag[OSCE_MAG_SIZE], v[OSCE_LOGS_MAX], *noisy;
+    const int halves = num_subframes > 2 ? 2 : 1;
+    /* without NLSF interpolation both halves have the same filter, hence the same spectrum */
+    const int filters = halves == 2 && memcmp(psDecCtrl->PredCoef_Q12[0], psDecCtrl->PredCoef_Q12[1], lpc_order * sizeof(opus_int16)) != 0 ? 2 : 1;
+    const int na = filters * OSCE_CLEAN_SPEC_NUM_BANDS;
+    int i, k;
+
+    celt_assert(lpc_order <= 16 && num_subframes <= 4 && OSCE_LOGS_MAX >= 2 * (OSCE_CLEAN_SPEC_NUM_BANDS + 20) + 4);
+    for (k = 0; k < filters; k++)
+    {
+        float a[17] = {1};
+        for (i = 0; i < lpc_order; i++) a[i+1] = - (float)psDecCtrl->PredCoef_Q12[k][i] / (1U << 12);
+        osce_inv_mag_lpc_neon(mag, a);
+        osce_clean_bands_neon(v + k * OSCE_CLEAN_SPEC_NUM_BANDS, mag);
+    }
+    noisy = v + na;
+    for (k = 0; k < halves; k++, noisy += 20)
+    {
+        osce_mag_spec_neon(mag, signal + 160 * k, osce_window);
+        osce_noisy_bands_neon(noisy, mag);
+        noisy[18] = noisy[19] = 1;
+    }
+    /* the division by 2^16 is exact */
+    for (i = 0; i < 4; i++) noisy[i] = i < num_subframes ? psDecCtrl->Gains_Q16[i] * (1.f / (1UL << 16)) : 1;
+
+    osce_logs(v, na, 0.3f, (int)(noisy - v) + 4);
+
+    for (k = 0; k < halves; k++)
+    {
+        OPUS_COPY(clean[k], v + (filters - 1) * k * OSCE_CLEAN_SPEC_NUM_BANDS, OSCE_CLEAN_SPEC_NUM_BANDS);
+        dct(cepstrum[k], v + na + 20 * k);
+    }
+    OPUS_COPY(log_gains, noisy, num_subframes);
+}
+#endif
+#else
 static void apply_filterbank(float *x_out, float *x_in, const int *center_bins, const float* band_weights, int num_bands)
 {
     int b, i;
@@ -288,6 +483,7 @@ static void calculate_cepstrum(float *cepstrum, float *signal)
     celt_assert(OSCE_NOISY_SPEC_NUM_BANDS == NB_BANDS);
     dct(cepstrum, spec);
 }
+#endif
 
 static void calculate_acorr(float *acorr, float *signal, int lag)
 {
@@ -378,6 +574,15 @@ void osce_calculate_features(
     int num_subframes, num_samples;
     float buffer[OSCE_FEATURES_MAX_HISTORY + OSCE_MAX_FEATURE_FRAMES * 80];
     float *frame, *pfeatures;
+#ifdef OPUS_FAST
+#if defined(OSCE_BANDS_NEON)
+    float log_gains[4], clean[2][OSCE_CLEAN_SPEC_NUM_BANDS], cepstrum[2][OSCE_NOISY_SPEC_NUM_BANDS];
+#elif defined(OSCE_FEATURES_NEON_H)
+    float log_gains[4];
+#elif defined(OPUS_X86_COPY_AVX2)
+    float log_gains[8];
+#endif
+#endif
     OSCEFeatureState *psFeatures;
     int i, n, k;
 #ifdef WRITE_FEATURES
@@ -388,8 +593,12 @@ void osce_calculate_features(
     }
 #endif
 
+#ifdef OPUS_FAST
+    /* not cleared; history and num_samples are written below, nothing reads further */
+#else
     /*OPUS_CLEAR(buffer, 1);*/
     memset(buffer, 0, sizeof(buffer));
+#endif
 
     num_subframes = psDec->nb_subfr;
     num_samples = num_subframes * 80;
@@ -406,12 +615,53 @@ void osce_calculate_features(
     }
     OPUS_COPY(buffer, psFeatures->signal_history, OSCE_FEATURES_MAX_HISTORY);
 
+#ifdef OPUS_FAST
+#if defined(OSCE_BANDS_NEON)
+    osce_spectra_neon(clean, cepstrum, log_gains, psDecCtrl, psDec->LPC_order, &buffer[OSCE_FEATURES_MAX_HISTORY - 160], num_subframes);
+#elif defined(OSCE_FEATURES_NEON_H)
+    /* the division by 2^16 is exact */
+    celt_assert(num_subframes <= 4);
+    vst1q_f32(log_gains, osce_log_ps(vaddq_f32(vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(psDecCtrl->Gains_Q16)), 1.f / (1UL << 16)), vdupq_n_f32(1e-9f)), 1));
+#elif defined(OPUS_X86_COPY_AVX2)
+    celt_assert(num_subframes <= 4);
+    for (k = 0; k < 8; k++) log_gains[k] = k < 4 ? (float) psDecCtrl->Gains_Q16[k] / (1UL << 16) : 1;
+    osce_log_spec_avx2(log_gains, 4, 1);
+#endif
+#endif
+
     for (k = 0; k < num_subframes; k++)
     {
         pfeatures = features + k * OSCE_FEATURE_DIM;
         frame = &buffer[OSCE_FEATURES_MAX_HISTORY + k * 80];
         OPUS_CLEAR(pfeatures, OSCE_FEATURE_DIM); /* precaution */
 
+#ifdef OPUS_FAST
+#if defined(OSCE_BANDS_NEON)
+        OPUS_COPY(pfeatures + OSCE_CLEAN_SPEC_START, clean[k >> 1], OSCE_CLEAN_SPEC_LENGTH);
+        OPUS_COPY(pfeatures + OSCE_NOISY_CEPSTRUM_START, cepstrum[k >> 1], OSCE_NOISY_CEPSTRUM_LENGTH);
+#else
+        /* clean spectrum from lpcs (update every other frame) */
+        /* without NLSF interpolation both halves have the same filter, hence the same spectrum */
+        if (k % 2 == 0 && !(k == 2 && memcmp(psDecCtrl->PredCoef_Q12[0], psDecCtrl->PredCoef_Q12[1], psDec->LPC_order * sizeof(opus_int16)) == 0))
+        {
+            calculate_log_spectrum_from_lpc(pfeatures + OSCE_CLEAN_SPEC_START, psDecCtrl->PredCoef_Q12[k >> 1], psDec->LPC_order);
+        }
+        else
+        {
+            OPUS_COPY(pfeatures + OSCE_CLEAN_SPEC_START, pfeatures + OSCE_CLEAN_SPEC_START - OSCE_FEATURE_DIM, OSCE_CLEAN_SPEC_LENGTH);
+        }
+
+        /* noisy cepstrum from signal (update every other frame) */
+        if (k % 2 == 0)
+        {
+            calculate_cepstrum(pfeatures + OSCE_NOISY_CEPSTRUM_START, frame - 160);
+        }
+        else
+        {
+            OPUS_COPY(pfeatures + OSCE_NOISY_CEPSTRUM_START, pfeatures + OSCE_NOISY_CEPSTRUM_START - OSCE_FEATURE_DIM, OSCE_NOISY_CEPSTRUM_LENGTH);
+        }
+#endif
+#else
         /* clean spectrum from lpcs (update every other frame) */
         if (k % 2 == 0)
         {
@@ -431,11 +681,22 @@ void osce_calculate_features(
         {
             OPUS_COPY(pfeatures + OSCE_NOISY_CEPSTRUM_START, pfeatures + OSCE_NOISY_CEPSTRUM_START - OSCE_FEATURE_DIM, OSCE_NOISY_CEPSTRUM_LENGTH);
         }
+#endif
 
         /* pitch hangover and zero value replacement */
         periods[k] = pitch_postprocessing(psFeatures, psDecCtrl->pitchL[k], psDec->indices.signalType);
 
         /* auto-correlation around pitch lag */
+#ifdef OPUS_FAST
+#if defined(OSCE_FEATURES_NEON_H)
+        /* two subframes at a time */
+        if (k & 1) osce_acorr2_neon(pfeatures - OSCE_FEATURE_DIM + OSCE_ACORR_START, frame - 80, periods[k-1], pfeatures + OSCE_ACORR_START, frame, periods[k]);
+        else if (k == num_subframes - 1)
+#elif defined(OPUS_X86_COPY_AVX2) /* two subframes at a time */
+        if (k & 1) osce_acorr2_avx2(pfeatures - OSCE_FEATURE_DIM + OSCE_ACORR_START, frame - 80, periods[k-1], pfeatures + OSCE_ACORR_START, frame, periods[k]);
+        else if (k == num_subframes - 1)
+#endif
+#endif
         calculate_acorr(pfeatures + OSCE_ACORR_START, frame, periods[k]);
 
         /* ltp */
@@ -446,7 +707,17 @@ void osce_calculate_features(
         }
 
         /* frame gain */
+#ifdef OPUS_FAST
+#if defined(OSCE_FEATURES_NEON_H)
+        pfeatures[OSCE_LOG_GAIN_START] = log_gains[k];
+#elif defined(OPUS_X86_COPY_AVX2)
+        pfeatures[OSCE_LOG_GAIN_START] = log_gains[k];
+#else
         pfeatures[OSCE_LOG_GAIN_START] = log((float) psDecCtrl->Gains_Q16[k] / (1UL << 16) + 1e-9f);
+#endif
+#else
+        pfeatures[OSCE_LOG_GAIN_START] = log((float) psDecCtrl->Gains_Q16[k] / (1UL << 16) + 1e-9f);
+#endif
 
 #ifdef WRITE_FEATURES
         fwrite(pfeatures, sizeof(*pfeatures), 93, f_feat);

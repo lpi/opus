@@ -32,6 +32,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "SigProc_FLP.h"
 #include "tuning_parameters.h"
 #include "define.h"
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/burg_avx2.h"
+#endif
 
 #define MAX_FRAME_SIZE              384 /* subfr_length * nb_subfr = ( 0.005 * 16000 + 16 ) * 4 = 384*/
 
@@ -46,6 +49,11 @@ silk_float silk_burg_modified_FLP(          /* O    returns residual energy     
     int                 arch
 )
 {
+#ifdef OPUS_X86_COPY_AVX2
+    burg_input b;
+    burg_prepare( &b, x, subfr_length, nb_subfr, D );
+    return burg_modified_avx2_kernel( A, &b, minInvGain, 0, nb_subfr, 1e-1 );
+#else
     opus_int         k, n, s, reached_max_gain;
     double           C0, invGain, num, nrg_f, nrg_b, rc, Atmp, tmp1, tmp2;
     const silk_float *x_ptr;
@@ -184,4 +192,5 @@ silk_float silk_burg_modified_FLP(          /* O    returns residual energy     
 
     /* Return residual energy */
     return (silk_float)nrg_f;
+#endif
 }

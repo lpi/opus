@@ -61,6 +61,16 @@
 #define OPUS_ARCHMASK 7
 int opus_select_arch(void);
 
+#elif defined(OPUS_ARM_DOTPROD_DISPATCH)
+
+/* AArch64, where NEON is always there; only the int8 DNN kernels
+ * are chosen at run time (celt/arm/select_arch.c):
+ * arch[0] -> NEON
+ * arch[1] -> NEON+DOTPROD
+ */
+#define OPUS_ARCHMASK 1
+int opus_select_arch(void);
+
 #else
 #define OPUS_ARCHMASK 0
 

@@ -118,6 +118,10 @@ static opus_int32 LPC_inverse_pred_gain_QA_c(               /* O   Returns inver
     return invGain_Q30;
 }
 
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/LPC_inv_pred_gain_avx2.h"
+#endif
+
 /* For input in Q12 domain */
 opus_int32 silk_LPC_inverse_pred_gain_c(            /* O   Returns inverse prediction gain in energy domain, Q30        */
     const opus_int16            *A_Q12,             /* I   Prediction coefficients, Q12 [order]                         */
@@ -137,5 +141,11 @@ opus_int32 silk_LPC_inverse_pred_gain_c(            /* O   Returns inverse predi
     if( DC_resp >= 4096 ) {
         return 0;
     }
+#ifdef OPUS_X86_COPY_AVX2
+    if( order == 10 || order == 16 ) {
+        opus_int32 invGain_Q30;
+        if( lpc_inverse_pred_gain_10_16( &invGain_Q30, A_Q12, order ) ) return invGain_Q30;
+    }
+#endif
     return LPC_inverse_pred_gain_QA_c( Atmp_QA, order );
 }

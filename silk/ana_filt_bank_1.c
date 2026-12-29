@@ -30,6 +30,13 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "SigProc_FIX.h"
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/allpass_avx2.h"
+#endif
+
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/halfband_neon.h"
+#endif
 
 /* Coefficients for 2-band filter bank based on first-order allpass filters */
 static const opus_int16 A_fb1_20 = 5394 << 1;
@@ -44,11 +51,28 @@ void silk_ana_filt_bank_1(
     const opus_int32            N                   /* I    Number of input samples                                     */
 )
 {
+#ifdef OPUS_FAST
+    opus_int      k = 0, N2 = silk_RSHIFT( N, 1 );
+    opus_int32    in32, X, Y, out_1, out_2;
+
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the C does the rest of a length that is no multiple of 8 */
+    k = N2 & ~3;
+    halfband_neon( in, S, outL, outH, 65536 + A_fb1_21, A_fb1_20, k );
+#endif
+
+    /* Internal variables and state are in Q10 format */
+#ifdef OPUS_X86_COPY_AVX2
+    k = silk_allpass_pair( in, S, outL, outH, N2, 65536 + A_fb1_21, A_fb1_20 );
+#endif
+    for( ; k < N2; k++ ) {
+#else
     opus_int      k, N2 = silk_RSHIFT( N, 1 );
     opus_int32    in32, X, Y, out_1, out_2;
 
     /* Internal variables and state are in Q10 format */
     for( k = 0; k < N2; k++ ) {
+#endif
         /* Convert to Q10 */
         in32 = silk_LSHIFT( (opus_int32)in[ 2 * k ], 10 );
 

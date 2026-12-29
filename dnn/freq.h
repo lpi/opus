@@ -54,12 +54,24 @@ extern const float dct_table[NB_BANDS*NB_BANDS];
 
 void lpcn_compute_band_energy(float *bandE, const kiss_fft_cpx *X);
 void burg_cepstral_analysis(float *ceps, const float *x);
+#ifdef OPUS_X86_COPY_AVX2
+void burg_cepstral_frames(float *ceps, int stride, const float *x, int n);
+#endif
 
+#ifdef OPUS_FAST
+void apply_window(float *y, const float *x);
+#else
 void apply_window(float *x);
+#endif
 void dct(float *out, const float *in);
 void forward_transform(kiss_fft_cpx *out, const float *in);
 float lpc_from_cepstrum(float *lpc, const float *cepstrum);
+#ifdef OPUS_FAST
+void lpc_from_two_cepstra(float *lpc0, float *lpc1, const float *cepstrum0, const float *cepstrum1);
+void apply_window(float *y, const float *x);
+#else
 void apply_window(float *x);
+#endif
 void lpc_weighting(float *lpc, float gamma);
 
 #endif

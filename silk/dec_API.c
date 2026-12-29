@@ -392,8 +392,14 @@ opus_int silk_Decode(                                   /* O    Returns error co
     *nSamplesOut = silk_DIV32( nSamplesOutDec * decControl->API_sampleRate, silk_SMULBB( channel_state[ 0 ].fs_kHz, 1000 ) );
 
     /* Set up pointers to temp buffers */
+#ifdef OPUS_FAST
+    celt_assert( decControl->samplesOut16 == NULL || decControl->nChannelsAPI == 1 );
+    ALLOC( samplesOut2_tmp, decControl->samplesOut16 != NULL ? ALLOC_NONE : *nSamplesOut, opus_int16 );
+    resample_out_ptr = decControl->samplesOut16 != NULL ? decControl->samplesOut16 : samplesOut2_tmp;
+#else
     ALLOC( samplesOut2_tmp, *nSamplesOut, opus_int16 );
     resample_out_ptr = samplesOut2_tmp;
+#endif
 
 #ifdef ENABLE_OSCE_BWE
     ALLOC(resamp_buffer, 3 * MAX_FRAME_LENGTH, opus_int16);
@@ -439,7 +445,11 @@ opus_int silk_Decode(                                   /* O    Returns error co
             for( i = 0; i < *nSamplesOut; i++ ) {
                 samplesOut[ n + 2 * i ] = INT16TORES(resample_out_ptr[ i ]);
             }
+#ifdef OPUS_FAST
+        } else if( decControl->samplesOut16 == NULL ) {
+#else
         } else {
+#endif
             for( i = 0; i < *nSamplesOut; i++ ) {
                 samplesOut[ i ] = INT16TORES(resample_out_ptr[ i ]);
             }

@@ -39,6 +39,16 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #define SCRATCH_SIZE        22
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/pitch_analysis_neon.h"
+#include "arm/halfband_neon.h"
+#include "resampler_rom.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/pitch_analysis_avx2.h"
+#include "x86/allpass_avx2.h"
+#include "resampler_rom.h"
+#endif
+
 /************************************************************/
 /* Internally used functions                                */
 /************************************************************/
@@ -84,14 +94,30 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
     silk_float frame_4kHz[  PE_MAX_FRAME_LENGTH_MS * 4 ];
     opus_int16 frame_8_FIX[ PE_MAX_FRAME_LENGTH_MS * 8 ];
     opus_int16 frame_4_FIX[ PE_MAX_FRAME_LENGTH_MS * 4 ];
+#if defined(OPUS_ARM_NEON_EXACT)
+    opus_int16 frame_4_lp[ PE_MAX_FRAME_LENGTH_MS * 4 ];
+#elif defined(OPUS_X86_COPY_AVX2)
+    opus_int16 frame_4_lp[ PE_MAX_FRAME_LENGTH_MS * 4 ];
+    pe_windows windows;
+#endif
     opus_int32 filt_state[ 6 ];
     silk_float threshold, contour_bias;
     silk_float C[ PE_MAX_NB_SUBFR][ (PE_MAX_LAG >> 1) + 5 ];
     opus_val32 xcorr[ PE_MAX_LAG_MS * 4 - PE_MIN_LAG_MS * 4 + 1 ];
+#ifndef OPUS_FAST
     silk_float CC[ PE_NB_CBKS_STAGE2_EXT ];
+#endif
     const silk_float *target_ptr, *basis_ptr;
     double    cross_corr, normalizer, energy, energy_tmp;
     opus_int   d_srch[ PE_D_SRCH_LENGTH ];
+#if defined(OPUS_ARM_NEON_EXACT)
+    silk_float CC_best[ PE_D_SRCH_LENGTH + 3 ];
+    opus_int32 CBi_best[ PE_D_SRCH_LENGTH + 3 ];
+#else
+#ifdef OPUS_FAST
+    silk_float CC[ PE_NB_CBKS_STAGE2_EXT ];
+#endif
+#endif
     opus_int16 d_comp[ (PE_MAX_LAG >> 1) + 5 ];
     opus_int   length_d_srch, length_d_comp;
     silk_float Cmax, CCmax, CCmax_b, CCmax_new_b, CCmax_new;
@@ -137,8 +163,17 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
         /* Resample to 16 -> 8 khz */
         opus_int16 frame_16_FIX[ 16 * PE_MAX_FRAME_LENGTH_MS ];
         silk_float2short_array( frame_16_FIX, frame, frame_length );
+#if defined(OPUS_ARM_NEON_EXACT)
+        /* and on to 4 kHz, both in one loop */
+        silk_memset( filt_state, 0, 4 * sizeof( opus_int32 ) );
+        halfband_twice_neon( frame_16_FIX, filt_state, frame_8_FIX, NULL, &filt_state[ 2 ], frame_4_FIX, NULL,
+            65536 + silk_resampler_down2_1, silk_resampler_down2_0, frame_length_8kHz );
+#elif defined(OPUS_X86_COPY_AVX2) /* and to 4 kHz at the same time */
+        silk_allpass_down4( frame_16_FIX, frame_8_FIX, frame_4_FIX, frame_length_8kHz, 65536 + silk_resampler_down2_1, silk_resampler_down2_0 );
+#else
         silk_memset( filt_state, 0, 2 * sizeof( opus_int32 ) );
         silk_resampler_down2( filt_state, frame_8_FIX, frame_16_FIX, frame_length );
+#endif
         silk_short2float_array( frame_8kHz, frame_8_FIX, frame_length_8kHz );
     } else if( Fs_kHz == 12 ) {
         /* Resample to 12 -> 8 khz */
@@ -153,14 +188,34 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
     }
 
     /* Decimate again to 4 kHz */
+#if defined(OPUS_ARM_NEON_EXACT)
+    if( Fs_kHz != 16 )
+#elif defined(OPUS_X86_COPY_AVX2)
+    if( Fs_kHz != 16 )
+#endif
+#ifdef OPUS_FAST
+    {
+        silk_memset( filt_state, 0, 2 * sizeof( opus_int32 ) );
+        silk_resampler_down2( filt_state, frame_4_FIX, frame_8_FIX, frame_length_8kHz );
+    }
+#else
     silk_memset( filt_state, 0, 2 * sizeof( opus_int32 ) );
     silk_resampler_down2( filt_state, frame_4_FIX, frame_8_FIX, frame_length_8kHz );
+#endif
+#if defined(OPUS_ARM_NEON_EXACT) || defined(OPUS_X86_COPY_AVX2)
+    /* the same on the 16-bit samples */
+    pe_lowpass( frame_4kHz, frame_4_lp, frame_4_FIX, frame_length_4kHz );
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* the same on the 16-bit samples */
+    pe_lowpass( frame_4kHz, frame_4_lp, frame_4_FIX, frame_length_4kHz );
+#else
     silk_short2float_array( frame_4kHz, frame_4_FIX, frame_length_4kHz );
 
     /* Low-pass filter */
     for( i = frame_length_4kHz - 1; i > 0; i-- ) {
         frame_4kHz[ i ] = silk_ADD_SAT16( frame_4kHz[ i ], frame_4kHz[ i - 1 ] );
     }
+#endif
 
     /******************************************************************************
     * FIRST STAGE, operating in 4 khz
@@ -180,6 +235,9 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
 
         celt_pitch_xcorr( target_ptr, target_ptr-max_lag_4kHz, xcorr, sf_length_8kHz, max_lag_4kHz - min_lag_4kHz + 1, arch );
 
+#if defined(OPUS_ARM_NEON_EXACT) || defined(OPUS_X86_COPY_AVX2)
+        pe_stage1( C[ 0 ], &frame_4_lp[ target_ptr - frame_4kHz ], xcorr, min_lag_4kHz, max_lag_4kHz );
+#else
         /* Calculate first vector products before loop */
         cross_corr = xcorr[ max_lag_4kHz - min_lag_4kHz ];
         normalizer = silk_energy_FLP( target_ptr, sf_length_8kHz ) +
@@ -204,6 +262,7 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
                 basis_ptr[ sf_length_8kHz ] * (double)basis_ptr[ sf_length_8kHz ];
             C[ 0 ][ d ] += (silk_float)( 2 * cross_corr / normalizer );
         }
+#endif
         /* Update target pointer */
         target_ptr += sf_length_8kHz;
     }
@@ -215,11 +274,27 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
 
     /* Sort */
     length_d_srch = 4 + 2 * complexity;
+#ifdef OPUS_FAST
+    celt_assert( 3 * length_d_srch <= PE_D_SRCH_LENGTH );
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* only what is needed of it */
+    Cmax = pe_max( &C[ 0 ][ min_lag_4kHz ], max_lag_4kHz - min_lag_4kHz + 1 );
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* only what is needed of it */
+    Cmax = pe_max( &C[ 0 ][ min_lag_4kHz ], max_lag_4kHz - min_lag_4kHz + 1 );
+#else
+    silk_insertion_sort_decreasing_FLP( &C[ 0 ][ min_lag_4kHz ], d_srch, max_lag_4kHz - min_lag_4kHz + 1, length_d_srch );
+    Cmax = C[ 0 ][ min_lag_4kHz ];
+#endif
+
+    /* Escape if correlation is very low already here */
+#else
     celt_assert( 3 * length_d_srch <= PE_D_SRCH_LENGTH );
     silk_insertion_sort_decreasing_FLP( &C[ 0 ][ min_lag_4kHz ], d_srch, max_lag_4kHz - min_lag_4kHz + 1, length_d_srch );
 
     /* Escape if correlation is very low already here */
     Cmax = C[ 0 ][ min_lag_4kHz ];
+#endif
     if( Cmax < 0.2f ) {
         silk_memset( pitch_out, 0, nb_subfr * sizeof( opus_int ) );
         *LTPCorr      = 0.0f;
@@ -229,6 +304,11 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
     }
 
     threshold = search_thres1 * Cmax;
+#if defined(OPUS_ARM_NEON_EXACT)
+    length_d_srch = pe_candidates( d_srch, &C[ 0 ][ min_lag_4kHz ], max_lag_4kHz - min_lag_4kHz + 1, threshold, min_lag_4kHz, length_d_srch );
+#elif defined(OPUS_X86_COPY_AVX2)
+    length_d_srch = pe_candidates( d_srch, &C[ 0 ][ min_lag_4kHz ], max_lag_4kHz - min_lag_4kHz + 1, threshold, min_lag_4kHz, length_d_srch );
+#else
     for( i = 0; i < length_d_srch; i++ ) {
         /* Convert to 8 kHz indices for the sorted correlation that exceeds the threshold */
         if( C[ 0 ][ min_lag_4kHz + i ] > threshold ) {
@@ -238,8 +318,15 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
             break;
         }
     }
+#endif
     celt_assert( length_d_srch > 0 );
 
+#if defined(OPUS_ARM_NEON_EXACT)
+    length_d_srch = pe_lag_lists( d_srch, d_comp, &length_d_comp, length_d_srch, min_lag_8kHz, max_lag_8kHz );
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* the lists as sets */
+    length_d_comp = pe_neighbours( &windows, d_comp, d_srch, length_d_srch, min_lag_8kHz, max_lag_8kHz );
+#else
     for( i = min_lag_8kHz - 5; i < max_lag_8kHz + 5; i++ ) {
         d_comp[ i ] = 0;
     }
@@ -272,6 +359,7 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
             length_d_comp++;
         }
     }
+#endif
 
     /**********************************************************************************
     ** SECOND STAGE, operating at 8 kHz, on lag sections with high correlation
@@ -285,8 +373,22 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
         target_ptr = &frame[ PE_LTP_MEM_LENGTH_MS * 8 ];
     } else {
         target_ptr = &frame_8kHz[ PE_LTP_MEM_LENGTH_MS * 8 ];
+#ifdef OPUS_FAST
+    }
+#if defined(OPUS_ARM_NEON_EXACT)
+    pe_stage2( C, target_ptr - PE_LTP_MEM_LENGTH_MS * 8, d_comp, length_d_comp, nb_subfr, Fs_kHz != 8 );
+    k = nb_subfr;
+#elif defined(OPUS_X86_COPY_AVX2)
+    pe_stage2( C, target_ptr - PE_LTP_MEM_LENGTH_MS * 8, d_comp, length_d_comp, nb_subfr );
+    k = nb_subfr;
+#else
+    k = 0;
+#endif
+    for( ; k < nb_subfr; k++ ) {
+#else
     }
     for( k = 0; k < nb_subfr; k++ ) {
+#endif
         energy_tmp = silk_energy_FLP( target_ptr, sf_length_8kHz ) + 1.0;
         for( j = 0; j < length_d_comp; j++ ) {
             d = d_comp[ j ];
@@ -317,7 +419,11 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
         } else if( Fs_kHz == 16 ) {
             prevLag = silk_RSHIFT( prevLag, 1 );
         }
+#ifdef OPUS_X86_COPY_AVX2
+        prevLag_log2 = prevLag < PE_LAGS8 ? pe_log2[ prevLag ] : silk_log2( (silk_float)prevLag );
+#else
         prevLag_log2 = silk_log2( (silk_float)prevLag );
+#endif
     } else {
         prevLag_log2 = 0;
     }
@@ -338,7 +444,42 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
         nb_cbk_search  = PE_NB_CBKS_STAGE2_10MS;
     }
 
+#if defined(OPUS_ARM_NEON_EXACT)
+    pe_contours( CC_best, CBi_best, C, d_srch, length_d_srch, Lag_CB_ptr, cbk_size, nb_cbk_search, nb_subfr );
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+    /* eight candidates at a time */
+    lag = pe_choose( &CCmax, &CBimax, C, &windows, Lag_CB_ptr, cbk_size, nb_cbk_search, nb_subfr, prevLag, prevLag_log2, *LTPCorr, nb_subfr * search_thres2 );
+#else
     for( k = 0; k < length_d_srch; k++ ) {
+#ifdef OPUS_FAST
+        d = d_srch[ k ];
+#if defined(OPUS_ARM_NEON_EXACT)
+        CCmax_new  = CC_best[ k ];
+        CBimax_new = CBi_best[ k ];
+#else
+        for( j = 0; j < nb_cbk_search; j++ ) {
+            CC[j] = 0.0f;
+            for( i = 0; i < nb_subfr; i++ ) {
+                /* Try all codebooks */
+                CC[ j ] += C[ i ][ d + matrix_ptr( Lag_CB_ptr, i, j, cbk_size )];
+            }
+        }
+        /* Find best codebook */
+        CCmax_new  = -1000.0f;
+        CBimax_new = 0;
+        for( i = 0; i < nb_cbk_search; i++ ) {
+            if( CC[ i ] > CCmax_new ) {
+                CCmax_new = CC[ i ];
+                CBimax_new = i;
+            }
+        }
+#endif
+
+        /* the biases below only lower it */
+        if( CCmax_new <= CCmax_b || CCmax_new <= nb_subfr * search_thres2 ) {
+            continue;
+#else
         d = d_srch[ k ];
         for( j = 0; j < nb_cbk_search; j++ ) {
             CC[j] = 0.0f;
@@ -355,6 +496,7 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
                 CCmax_new = CC[ i ];
                 CBimax_new = i;
             }
+#endif
         }
 
         /* Bias towards shorter lags */
@@ -377,6 +519,7 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
             CBimax  = CBimax_new;
         }
     }
+#endif
 
     if( lag == -1 ) {
         /* No suitable candidate found */
@@ -410,6 +553,17 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
 
         CCmax = -1000.0f;
 
+#if defined(OPUS_ARM_NEON_EXACT) || defined(OPUS_X86_COPY_AVX2)
+        if( nb_subfr == PE_MAX_NB_SUBFR ) {
+            cbk_size      = PE_NB_CBKS_STAGE3_MAX;
+            Lag_CB_ptr    = &silk_CB_lags_stage3[ 0 ][ 0 ];
+        } else {
+            cbk_size      = PE_NB_CBKS_STAGE3_10MS;
+            Lag_CB_ptr    = &silk_CB_lags_stage3_10_ms[ 0 ][ 0 ];
+        }
+        contour_bias = PE_FLATCONTOUR_BIAS / lag;
+        lag_new = pe_stage3( &CBimax, frame, lag, start_lag, end_lag, max_lag, sf_length, nb_subfr, complexity, contour_bias, arch );
+#else
         /* Calculate the correlations and energies needed in stage 3 */
         silk_P_Ana_calc_corr_st3( cross_corr_st3, frame, start_lag, sf_length, nb_subfr, complexity, arch );
         silk_P_Ana_calc_energy_st3( energies_st3, frame, start_lag, sf_length, nb_subfr, complexity );
@@ -455,6 +609,7 @@ opus_int silk_pitch_analysis_core_FLP(      /* O    Voicing estimate: 0 voiced, 
             }
             lag_counter++;
         }
+#endif
 
         for( k = 0; k < nb_subfr; k++ ) {
             pitch_out[ k ] = lag_new + matrix_ptr( Lag_CB_ptr, k, CBimax, cbk_size );

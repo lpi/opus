@@ -41,6 +41,9 @@
 #include "stack_alloc.h"
 #include "mathops.h"
 #include "celt_lpc.h"
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/pitch_avx2.h"
+#endif
 
 static void find_best_pitch(opus_val32 *xcorr, opus_val16 *y, int len,
                             int max_pitch, int *best_pitch
@@ -231,7 +234,10 @@ celt_pitch_xcorr_c(const opus_val16 *_x, const opus_val16 *_y,
       opus_val32 *xcorr, int len, int max_pitch, int arch)
 {
 
-#if 0 /* This is a simple version of the pitch correlation that should work
+#ifdef OPUS_X86_COPY_AVX2
+   (void)arch;
+   pitch_xcorr_avx2(_x, _y, xcorr, len, max_pitch);
+#elif 0 /* This is a simple version of the pitch correlation that should work
          well on DSPs like Blackfin and TI C5x/C6x */
    int i, j;
 #ifdef FIXED_POINT

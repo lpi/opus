@@ -122,6 +122,12 @@ static OPUS_INLINE void silk_A2NLSF_init(
     silk_A2NLSF_trans_poly( Q, dd );
 }
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/A2NLSF_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/A2NLSF_avx2.h"
+#endif
+
 /* Compute Normalized Line Spectral Frequencies (NLSFs) from whitening filter coefficients      */
 /* If not all roots are found, the a_Q16 coefficients are bandwidth expanded until convergence. */
 void silk_A2NLSF(
@@ -146,6 +152,14 @@ void silk_A2NLSF(
     dd = silk_RSHIFT( d, 1 );
 
     silk_A2NLSF_init( a_Q16, P, Q, dd );
+
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* all roots at once; if one is missing, the C below starts over */
+    if( a2nlsf_neon( NLSF, P, Q, d ) ) return;
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* all roots at once; if one is missing, the C below starts over */
+    if( a2nlsf_avx2( NLSF, P, Q, d ) ) return;
+#endif
 
     /* Find roots, alternating between P and Q */
     p = P;                          /* Pointer to polynomial */

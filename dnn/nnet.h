@@ -41,6 +41,7 @@
 
 #define WEIGHT_BLOB_VERSION 0
 #define WEIGHT_BLOCK_SIZE 64
+
 typedef struct {
   const char *name;
   int type;
@@ -87,6 +88,9 @@ typedef struct {
 
 
 void compute_generic_dense(const LinearLayer *layer, float *output, const float *input, int activation, int arch);
+#ifdef OPUS_FAST
+void compute_generic_gru_sum(const LinearLayer *recurrent_weights, float *state, float *zrh, int arch);
+#endif
 void compute_generic_gru(const LinearLayer *input_weights, const LinearLayer *recurrent_weights, float *state, const float *in, int arch);
 void compute_generic_conv1d(const LinearLayer *layer, float *output, float *mem, const float *input, int input_size, int activation, int arch);
 void compute_generic_conv1d_dilation(const LinearLayer *layer, float *output, float *mem, const float *input, int input_size, int dilation, int activation, int arch);
@@ -133,13 +137,26 @@ void compute_linear_c(const LinearLayer *linear, float *out, const float *in);
 void compute_activation_c(float *output, const float *input, int N, int activation);
 void compute_conv2d_c(const Conv2dLayer *conv, float *out, float *mem, const float *in, int height, int hstride, int activation);
 
+#if defined(OPUS_ARM_NEON_EXACT) && defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+/* compute_conv2d() for two inputs one after the other, or 0 if it is no faster for this layer.
+   Not for clang, which has no caller (PITCHDNN_FRAMES). */
+#define CONV2D_PAIR
+int compute_conv2d_pair(const Conv2dLayer *conv, float *out, float *out2, float *mem, const float *in, const float *in2, int height, int activation);
+#endif
 
-#if defined(OPUS_ARM_MAY_HAVE_DOTPROD) || defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+#if (defined(OPUS_ARM_MAY_HAVE_DOTPROD) || defined(OPUS_ARM_MAY_HAVE_NEON_INTR)) && !defined(OPUS_ARM_NEON_EXACT)
 #include "arm/dnn_arm.h"
 #endif
 
 #if defined(OPUS_X86_MAY_HAVE_SSE2)
 #include "x86/dnn_x86.h"
+#endif
+
+#if defined(OPUS_ARM_DOTPROD_DISPATCH)
+/* compute_linear_c() with the int8 kernels chosen by arch */
+void compute_linear_arch(const LinearLayer *linear, float *out, const float *in, int arch);
+#define OVERRIDE_COMPUTE_LINEAR
+#define compute_linear(linear, out, in, arch) compute_linear_arch(linear, out, in, arch)
 #endif
 
 #ifndef OVERRIDE_COMPUTE_LINEAR

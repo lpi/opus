@@ -75,7 +75,7 @@
 
 /* Define OPUS_ARM_TX_MDCT helper if we are building for ARM Neon float */
 #ifndef OPUS_ARM_TX_MDCT
-#if !defined(FIXED_POINT) && defined(__aarch64__) && \
+#if !defined(FIXED_POINT) && defined(__aarch64__) && !defined(OPUS_ARM_NEON_EXACT) && \
     (defined(OPUS_ARM_MAY_HAVE_NEON_INTR) || defined(OPUS_ARM_PRESUME_NEON_INTR))
 #define OPUS_ARM_TX_MDCT (1)
 #endif

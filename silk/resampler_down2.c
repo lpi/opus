@@ -31,6 +31,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FIX.h"
 #include "resampler_rom.h"
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/allpass_avx2.h"
+#endif
+
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/halfband_neon.h"
+#endif
 
 /* Downsample by a factor 2 */
 void silk_resampler_down2(
@@ -40,14 +47,31 @@ void silk_resampler_down2(
     opus_int32                  inLen               /* I    Number of input samples                                     */
 )
 {
+#ifdef OPUS_FAST
+    opus_int32 k = 0, len2 = silk_RSHIFT32( inLen, 1 );
+#else
     opus_int32 k, len2 = silk_RSHIFT32( inLen, 1 );
+#endif
     opus_int32 in32, out32, Y, X;
 
     celt_assert( silk_resampler_down2_0 > 0 );
     celt_assert( silk_resampler_down2_1 < 0 );
 
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the C does the rest of a length that is no multiple of 8 */
+    k = len2 & ~3;
+    halfband_neon( in, S, out, NULL, 65536 + silk_resampler_down2_1, silk_resampler_down2_0, k );
+#endif
+
     /* Internal variables and state are in Q10 format */
+#ifdef OPUS_X86_COPY_AVX2
+    k = silk_allpass_pair( in, S, out, NULL, len2, 65536 + silk_resampler_down2_1, silk_resampler_down2_0 );
+#endif
+#ifdef OPUS_FAST
+    for( ; k < len2; k++ ) {
+#else
     for( k = 0; k < len2; k++ ) {
+#endif
         /* Convert to Q10 */
         in32 = silk_LSHIFT( (opus_int32)in[ 2 * k ], 10 );
 

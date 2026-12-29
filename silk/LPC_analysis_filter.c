@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FIX.h"
 #include "celt_lpc.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include <arm_neon.h>
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/decoder_avx2.h"
+#endif
 
 /*******************************************/
 /* LPC analysis filter                     */
@@ -79,7 +84,48 @@ void silk_LPC_analysis_filter(
     }
 #else
     (void)arch;
+#ifdef OPUS_FAST
+    ix = d;
+#ifdef OPUS_ARM_NEON_EXACT /* eight samples at a time, the last eight once more in part;
+                               the sums wrap as below, and the narrowing rounds and saturates once */
+    if( ( d == 16 || d == 10 ) && len - d >= 8 ) {
+        int16x8_t b0 = vld1q_s16( B ), b1 = vdupq_n_s16( 0 );
+        if( d == 16 ) {
+            b1 = vld1q_s16( B + 8 );
+        } else {
+            b1 = vsetq_lane_s16( B[ 8 ], b1, 0 );
+            b1 = vsetq_lane_s16( B[ 9 ], b1, 1 );
+        }
+        for( ; ix < len; ix += 8 ) {
+            const int16_t *p = &in[ ix = silk_min( ix, len - 8 ) ];
+            int16x8_t x = vld1q_s16( p );
+            int32x4_t lo = vshll_n_s16( vget_low_s16( x ), 12 ), hi = vshll_high_n_s16( x, 12 );
+#define SILK_TAP( k, b, l ) x = vld1q_s16( p - ( k ) ); lo = vmlsl_laneq_s16( lo, vget_low_s16( x ), b, l ); hi = vmlsl_high_laneq_s16( hi, x, b, l )
+            SILK_TAP( 1, b0, 0 ); SILK_TAP( 2, b0, 1 ); SILK_TAP( 3, b0, 2 ); SILK_TAP( 4, b0, 3 );
+            SILK_TAP( 5, b0, 4 ); SILK_TAP( 6, b0, 5 ); SILK_TAP( 7, b0, 6 ); SILK_TAP( 8, b0, 7 );
+            SILK_TAP( 9, b1, 0 ); SILK_TAP( 10, b1, 1 );
+            if( d == 16 ) {
+                SILK_TAP( 11, b1, 2 ); SILK_TAP( 12, b1, 3 ); SILK_TAP( 13, b1, 4 );
+                SILK_TAP( 14, b1, 5 ); SILK_TAP( 15, b1, 6 ); SILK_TAP( 16, b1, 7 );
+            }
+#undef SILK_TAP
+            vst1q_s16( &out[ ix ], vqrshrn_high_n_s32( vqrshrn_n_s32( lo, 12 ), hi, 12 ) );
+        }
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    if( len - d >= 16 ) {
+        if( d == 16 ) {
+            silk_LPC_filter_kernel_avx2( out, in, B, len, 16 );
+        } else {
+            silk_LPC_filter_kernel_avx2( out, in, B, len, d );
+        }
+        ix = len;
+    }
+#endif
+    for( ; ix < len; ix++ ) {
+#else
     for( ix = d; ix < len; ix++ ) {
+#endif
         in_ptr = &in[ ix - 1 ];
 
         out32_Q12 = silk_SMULBB( in_ptr[  0 ], B[ 0 ] );

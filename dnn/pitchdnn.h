@@ -32,5 +32,8 @@ float compute_pitchdnn(
     const float *xcorr_features,
     int arch
     );
+#ifdef OPUS_X86_COPY_AVX2
+void compute_pitchdnn_two(PitchDNNState *st, float pitch[2], const float *const if_features[2], const float *const xcorr_features[2], int arch);
+#endif
 
 #endif

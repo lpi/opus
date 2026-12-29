@@ -38,6 +38,11 @@
 
 #include "float_cast.h"
 #include "mathops.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include <arm_neon.h>
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/pcm_avx2.h"
+#endif
 
 /*Compute floor(sqrt(_val)) with exact arithmetic.
   _val must be greater than 0.
@@ -306,8 +311,28 @@ opus_val32 celt_rcp(opus_val32 x)
 
 void celt_float2int16_c(const float * OPUS_RESTRICT in, short * OPUS_RESTRICT out, int cnt)
 {
+#ifdef OPUS_FAST
+   int i = 0;
+#ifdef OPUS_ARM_NEON_EXACT /* FLOAT2INT16() on eight samples; compare and select, not min and max, so that a NaN too gives the C's -32768 */
+   const float32x4_t lo = vdupq_n_f32(-32768.f), hi = vdupq_n_f32(32767.f);
+   for (; i < cnt - 7; i += 8)
+   {
+      float32x4_t a = vmulq_n_f32(vld1q_f32(&in[i]), CELT_SIG_SCALE);
+      float32x4_t b = vmulq_n_f32(vld1q_f32(&in[i + 4]), CELT_SIG_SCALE);
+      a = vbslq_f32(vcgtq_f32(a, lo), a, lo);
+      b = vbslq_f32(vcgtq_f32(b, lo), b, lo);
+      a = vbslq_f32(vcltq_f32(a, hi), a, hi);
+      b = vbslq_f32(vcltq_f32(b, hi), b, hi);
+      vst1q_s16(&out[i], vmovn_high_s32(vmovn_s32(vcvtnq_s32_f32(a)), vcvtnq_s32_f32(b)));
+   }
+#elif defined(OPUS_X86_COPY_AVX2)
+   i = pcm_float2int16_avx2(out, in, cnt, 1);
+#endif
+   for (; i < cnt; i++)
+#else
    int i;
    for (i = 0; i < cnt; i++)
+#endif
    {
       out[i] = FLOAT2INT16(in[i]);
    }
@@ -321,6 +346,30 @@ int opus_limit2_checkwithin1_c(float * samples, int cnt)
       return 1;
    }
 
+#ifdef OPUS_ARM_NEON_EXACT /* nothing beyond -1/+1: nothing to clamp either, and the caller need not search */
+   {
+      uint32x4_t out_of_range = vdupq_n_u32(0);
+      const float32x4_t one = vdupq_n_f32(1.f);
+      for (i = 0; i < cnt - 7; i += 8)
+      {
+         out_of_range = vorrq_u32(out_of_range, vcagtq_f32(vld1q_f32(&samples[i]), one));
+         out_of_range = vorrq_u32(out_of_range, vcagtq_f32(vld1q_f32(&samples[i + 4]), one));
+      }
+      if (vmaxvq_u32(out_of_range) == 0)
+      {
+         for (; i < cnt; i++)
+         {
+            if (samples[i] > 1.f || samples[i] < -1.f)
+               break;
+         }
+         if (i == cnt)
+            return 1;
+      }
+   }
+#elif defined(OPUS_X86_COPY_AVX2) /* nothing beyond -1/+1: nothing to clamp either, and the caller need not search */
+   if (!(pcm_above_avx2(samples, cnt, 1.f) & 1))
+      return 1;
+#endif
    for (i = 0; i < cnt; i++)
    {
       float clippedVal = samples[i];

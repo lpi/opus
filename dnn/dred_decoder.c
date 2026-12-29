@@ -35,6 +35,75 @@
 #include "dred_decoder.h"
 #include "dred_coding.h"
 #include "celt/entdec.h"
+#ifdef OPUS_FAST
+#include "celt/entdec_inline.h"
+#include "dred_rdovae_stats_data.h"
+#include "dred_rdovae_constants.h"
+
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/dred_latents_avx2.h"
+
+void dred_decode_latents(ec_dec *dec, float *x, const opus_uint8 *scale, const opus_uint8 *r, const opus_uint8 *p0, int dim) {
+    dred_latents_avx2(dec, x, scale, r, p0, dim);
+}
+#else
+/* ec_laplace_decode_p0() on a local copy of the range decoder. The table of the size is computed as far as it is searched. After
+   a zero, the size is decoded from a table of zeros: that changes nothing in the decoder and saves a jump that is often wrong. */
+static OPUS_INLINE int laplace_decode_p0(ec_dec *dec, opus_uint32 p0, opus_uint32 decay) {
+    opus_uint32 icdf0 = 32768 - p0;
+    int s = ec_dec_icdf3_inline(dec, icdf0, icdf0>>1, 15);
+    opus_uint32 c = IMAX(7, decay) & -(opus_uint32)(s != 0);
+    int value = 1;
+    int v;
+    do {
+        opus_uint32 r = dec->rng>>15;
+        opus_uint32 t = dec->rng;
+        opus_uint32 d = dec->val;
+        opus_uint32 ci = c;
+        opus_uint32 si;
+#if defined(__GNUC__)
+        /* no instruction: or gcc computes all of the table before the first comparison, because it is the same each time around */
+        __asm__("" : "+r"(ci));
+#endif
+        si = IMUL32(r, ci);
+        v = 0;
+        while (d < si) {
+            t = si;
+            v++;
+            ci = v < 7 ? IMAX((opus_uint32)(7-v), (ci*decay)>>15) : 0;
+            si = IMUL32(r, ci);
+        }
+        dec->val = d-si;
+        dec->rng = t-si;
+        ec_dec_normalize_ahead(dec);
+        value += v;
+    } while (v == 7);
+    /* s: 0 zero, 1 positive, 2 negative */
+    return ((value ^ -(s>>1)) + (s>>1)) & -(s != 0);
+}
+
+void dred_decode_latents(ec_dec *dec, float *x, const opus_uint8 *scale, const opus_uint8 *r, const opus_uint8 *p0, int dim) {
+    int i;
+    ec_dec rc = *dec;
+    ec_dec_ahead(&rc, rc.rem);
+    for (i=0;i<dim;i++) {
+        int q;
+        if (r[i] == 0 || p0[i] == 255) {
+            x[i] = 0;
+            continue;
+        }
+        q = laplace_decode_p0(&rc, p0[i]<<7, r[i]<<7);
+        /* The encoder never produces values anywhere near this range. Bound
+           what a malicious packet can inject into the decoder network. */
+        q = IMAX(-1024, IMIN(1024, q));
+        x[i] = q*256.f/(scale[i] == 0 ? 1 : scale[i]);
+    }
+    ec_dec_write_back(dec, &rc);
+}
+#endif
+
+int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int max_dred_features, int dred_frame_offset)
+#else
 #include "celt/laplace.h"
 #include "dred_rdovae_stats_data.h"
 #include "dred_rdovae_constants.h"
@@ -53,6 +122,7 @@ void dred_decode_latents(ec_dec *dec, float *x, const opus_uint8 *scale, const o
 }
 
 int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int max_dred_features, int dred_frame_offset)
+#endif
 {
   ec_dec ec;
   int q_level;

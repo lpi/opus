@@ -32,6 +32,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "float_cast.h"
 #include "main.h"
 #include <math.h>
+#ifdef OPUS_X86_COPY_AVX2
+#include <immintrin.h>
+#endif
 
 
 /********************************************************************/
@@ -170,6 +173,19 @@ static OPUS_INLINE void silk_float2short_array(
 )
 {
     opus_int32 k;
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* float2int() is this conversion, both saturate */
+    for( ; length >= 8; length -= 8 ) {
+        const float32x4_t a = vld1q_f32( &in[ length - 8 ] ), b = vld1q_f32( &in[ length - 4 ] );
+        vst1q_s16( &out[ length - 8 ], vcombine_s16( vqmovn_s32( vcvtnq_s32_f32( a ) ), vqmovn_s32( vcvtnq_s32_f32( b ) ) ) );
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* the same conversion as float2int(), out of range gives the smallest integer in both */
+    for( ; length >= 8; length -= 8 ) {
+        const __m256i v = _mm256_cvtps_epi32( _mm256_loadu_ps( &in[ length - 8 ] ) );
+        _mm_storeu_si128( (__m128i *)&out[ length - 8 ], _mm_packs_epi32( _mm256_castsi256_si128( v ), _mm256_extracti128_si256( v, 1 ) ) );
+    }
+#endif
     for( k = length - 1; k >= 0; k-- ) {
         out[k] = silk_SAT16( (opus_int32)float2int( in[k] ) );
     }
@@ -183,6 +199,18 @@ static OPUS_INLINE void silk_short2float_array(
 )
 {
     opus_int32 k;
+#if defined(OPUS_ARM_NEON_EXACT)
+
+    for( ; length >= 8; length -= 8 ) {
+        const int16x8_t a = vld1q_s16( &in[ length - 8 ] );
+        vst1q_f32( &out[ length - 8 ], vcvtq_f32_s32( vmovl_s16( vget_low_s16( a ) ) ) );
+        vst1q_f32( &out[ length - 4 ], vcvtq_f32_s32( vmovl_high_s16( a ) ) );
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    for( ; length >= 8; length -= 8 ) {
+        _mm256_storeu_ps( &out[ length - 8 ], _mm256_cvtepi32_ps( _mm256_cvtepi16_epi32( _mm_loadu_si128( (const __m128i *)&in[ length - 8 ] ) ) ) );
+    }
+#endif
     for( k = length - 1; k >= 0; k-- ) {
         out[k] = (silk_float)in[k];
     }

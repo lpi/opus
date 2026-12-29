@@ -30,6 +30,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "SigProc_FIX.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/NLSF2A_neon.h"
+#endif
 
 /* Convert int32 coefficients to int16 coefs and make sure there's no wrap-around.
    This logic is reused in _celt_lpc(). Any bug fixes should also be applied there. */
@@ -43,6 +46,10 @@ void silk_LPC_fit(
 {
     opus_int    i, k, idx = 0;
     opus_int32    maxabs, absval, chirp_Q16;
+
+#ifdef OPUS_ARM_NEON_EXACT
+    if( d >= 4 && LPC_fit_neon( a_QOUT, a_QIN, QIN - QOUT, d ) ) return;
+#endif
 
     /* Limit the maximum absolute value of the prediction coefficients, so that they'll fit in int16 */
     for( i = 0; i < 10; i++ ) {

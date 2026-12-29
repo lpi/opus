@@ -38,6 +38,12 @@
 
 #define RESAMPLING_ORDER 8
 
+#ifdef OPUS_FAST
+/* room for two symbols per dimension and some more for large values; a multiple of 32 */
+#define DRED_LATENT_SYMS 64
+#define DRED_STATE_SYMS 128
+#endif
+
 typedef struct {
     RDOVAEEnc model;
     LPCNetEncState lpcnet_enc_state;
@@ -52,10 +58,28 @@ typedef struct {
     int dred_offset;
     int latent_offset;
     int last_extra_dred_offset;
+#ifdef OPUS_FAST
+    /* rings; frame i (0 is the newest) is in slot (history_pos + i) % DRED_NUM_REDUNDANCY_FRAMES.
+       latents_buffer_fill never exceeds that, so older frames are never read. */
+    int history_pos;
+    float latents_buffer[DRED_NUM_REDUNDANCY_FRAMES * DRED_LATENT_DIM];
+    int latents_buffer_fill;
+    float state_buffer[DRED_NUM_REDUNDANCY_FRAMES * DRED_STATE_DIM];
+    float resample_mem[RESAMPLING_ORDER + 1];
+    /* the range coder symbols of the latents at level latents_sym_level - 1 (0: not made yet), and how many; -1:
+       more than fit. See dred_make_symbols(). */
+    opus_uint32 latents_sym[DRED_NUM_REDUNDANCY_FRAMES][DRED_LATENT_SYMS];
+    signed char latents_nsym[DRED_NUM_REDUNDANCY_FRAMES];
+    unsigned char latents_sym_level[DRED_NUM_REDUNDANCY_FRAMES];
+    /* for each quantizer level the number of dimensions that are coded, then these dimensions */
+    unsigned char latent_dims[DRED_NUM_QUANTIZATION_LEVELS][1+DRED_LATENT_DIM];
+    unsigned char state_dims[DRED_NUM_QUANTIZATION_LEVELS][1+DRED_STATE_DIM];
+#else
     float latents_buffer[DRED_MAX_FRAMES * DRED_LATENT_DIM];
     int latents_buffer_fill;
     float state_buffer[DRED_MAX_FRAMES * DRED_STATE_DIM];
     float resample_mem[RESAMPLING_ORDER + 1];
+#endif
 } DREDEnc;
 
 int dred_encoder_load_model(DREDEnc* enc, const void *data, int len);

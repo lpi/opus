@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 #include "stack_alloc.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/NLSF_encode_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/NLSF_encode_avx2.h"
+#endif
 
 /***********************/
 /* NLSF vector encoder */
@@ -68,11 +73,64 @@ opus_int32 silk_NLSF_encode(                                    /* O    Returns 
 
     /* First stage: VQ */
     ALLOC( err_Q24, psNLSF_CB->nVectors, opus_int32 );
+#ifdef OPUS_ARM_NEON_EXACT
+    nlsf_vq( err_Q24, pNLSF_Q15, psNLSF_CB );
+#elif defined(OPUS_X86_COPY_AVX2)
+    nlsf_vq( err_Q24, pNLSF_Q15, psNLSF_CB );
+#else
     silk_NLSF_VQ( err_Q24, pNLSF_Q15, psNLSF_CB->CB1_NLSF_Q8, psNLSF_CB->CB1_Wght_Q9, psNLSF_CB->nVectors, psNLSF_CB->order );
+#endif
 
     /* Sort the quantization errors */
     ALLOC( tempIndices1, nSurvivors, opus_int );
+#ifdef OPUS_ARM_NEON_EXACT
+    celt_assert( psNLSF_CB->nVectors == 32 );
+    nlsf_rank( err_Q24, tempIndices1, nSurvivors );
+#elif defined(OPUS_X86_COPY_AVX2)
+    nlsf_survivors( tempIndices1, err_Q24, psNLSF_CB->nVectors, nSurvivors );
+#else
     silk_insertion_sort_increasing( err_Q24, tempIndices1, psNLSF_CB->nVectors, nSurvivors );
+#endif
+
+#ifdef OPUS_ARM_NEON_EXACT
+    /* eight survivors at once; the C below is for the rare search whose RD values overflow */
+    {
+        opus_int32 rate_Q25[ 32 ];
+        const opus_int16 *rate_Q7 = &( psNLSF_CB->order == 10 ? nlsf_first_rate_NB_MB : nlsf_first_rate_WB )[ ( signalType >> 1 ) * 32 ];
+        for( s = 0; s < nSurvivors; s++ ) {
+            rate_Q25[ s ] = silk_SMULBB( rate_Q7[ tempIndices1[ s ] ], silk_RSHIFT( NLSF_mu_Q20, 2 ) );
+        }
+        celt_assert( nSurvivors <= 32 );
+        ret = nlsf_search_neon( &bestIndex, &NLSFIndices[ 1 ], psNLSF_CB, tempIndices1, rate_Q25, nSurvivors, pNLSF_Q15, pW_Q2, NLSF_mu_Q20 );
+        if( ret >= 0 ) {
+            NLSFIndices[ 0 ] = (opus_int8)tempIndices1[ bestIndex ];
+            silk_NLSF_decode( pNLSF_Q15, NLSFIndices, psNLSF_CB );
+            RESTORE_STACK;
+            return ret;
+        }
+    }
+#endif
+
+#ifdef OPUS_X86_COPY_AVX2
+    /* sixteen survivors at once; the C below is for the rare search whose RD values overflow */
+    {
+        opus_int32 rate_Q25[ NLSF_VQ_MAX_VECTORS ];
+        celt_assert( nSurvivors <= NLSF_VQ_MAX_VECTORS );
+        iCDF_ptr = &psNLSF_CB->CB1_iCDF[ ( signalType >> 1 ) * psNLSF_CB->nVectors ];
+        for( s = 0; s < nSurvivors; s++ ) {
+            ind1 = tempIndices1[ s ];
+            prob_Q8 = ( ind1 == 0 ? 256 : iCDF_ptr[ ind1 - 1 ] ) - iCDF_ptr[ ind1 ];
+            rate_Q25[ s ] = silk_SMULBB( ( 8 << 7 ) - silk_lin2log( prob_Q8 ), silk_RSHIFT( NLSF_mu_Q20, 2 ) );
+        }
+        ret = nlsf_search_avx2( &bestIndex, &NLSFIndices[ 1 ], psNLSF_CB, tempIndices1, rate_Q25, nSurvivors, pNLSF_Q15, pW_Q2, NLSF_mu_Q20 );
+        if( ret >= 0 ) {
+            NLSFIndices[ 0 ] = (opus_int8)tempIndices1[ bestIndex ];
+            silk_NLSF_decode( pNLSF_Q15, NLSFIndices, psNLSF_CB );
+            RESTORE_STACK;
+            return ret;
+        }
+    }
+#endif
 
     ALLOC( RD_Q25, nSurvivors, opus_int32 );
     ALLOC( tempIndices2, nSurvivors * MAX_LPC_ORDER, opus_int8 );

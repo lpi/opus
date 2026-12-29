@@ -37,9 +37,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FIX.h"
 #include "tables.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/NLSF2A_neon.h"
+#endif
 
 #define QA      16
 
+#ifndef OPUS_ARM_NEON_EXACT
 /* helper function for NLSF2A(..) */
 static OPUS_INLINE void silk_NLSF2A_find_poly(
     opus_int32          *out,      /* O    intermediate polynomial, QA [dd+1]        */
@@ -61,6 +65,7 @@ static OPUS_INLINE void silk_NLSF2A_find_poly(
         out[1] -= ftmp;
     }
 }
+#endif
 
 /* compute whitening filter coefficients from normalized line spectral frequencies */
 void silk_NLSF2A(
@@ -79,6 +84,19 @@ void silk_NLSF2A(
       0, 9, 6, 3, 4, 5, 8, 1, 2, 7
     };
     const unsigned char *ordering;
+#ifdef OPUS_FAST
+    opus_int   k, i;
+    opus_int32 cos_LSF_QA[ SILK_MAX_ORDER_LPC ];
+    opus_int32 f_int, f_frac, cos_val, delta;
+    opus_int32 a32_QA1[ SILK_MAX_ORDER_LPC ];
+#ifndef OPUS_ARM_NEON_EXACT
+    opus_int   dd;
+    opus_int32 P[ SILK_MAX_ORDER_LPC / 2 + 1 ], Q[ SILK_MAX_ORDER_LPC / 2 + 1 ];
+    opus_int32 Ptmp, Qtmp;
+#endif
+
+    silk_assert( LSF_COS_TAB_SZ_FIX == 128 );
+#else
     opus_int   k, i, dd;
     opus_int32 cos_LSF_QA[ SILK_MAX_ORDER_LPC ];
     opus_int32 P[ SILK_MAX_ORDER_LPC / 2 + 1 ], Q[ SILK_MAX_ORDER_LPC / 2 + 1 ];
@@ -86,6 +104,7 @@ void silk_NLSF2A(
     opus_int32 a32_QA1[ SILK_MAX_ORDER_LPC ];
 
     silk_assert( LSF_COS_TAB_SZ_FIX == 128 );
+#endif
     celt_assert( d==10 || d==16 );
 
     /* convert LSFs to 2*cos(LSF), using piecewise linear curve from table */
@@ -110,6 +129,9 @@ void silk_NLSF2A(
         cos_LSF_QA[ordering[k]] = silk_RSHIFT_ROUND( silk_LSHIFT( cos_val, 8 ) + silk_MUL( delta, f_frac ), 20 - QA ); /* QA */
     }
 
+#ifdef OPUS_ARM_NEON_EXACT
+    NLSF2A_coefs_neon( a32_QA1, cos_LSF_QA, d );
+#else
     dd = silk_RSHIFT( d, 1 );
 
     /* generate even and odd polynomials using convolution */
@@ -125,6 +147,7 @@ void silk_NLSF2A(
         a32_QA1[ k ]     = -Qtmp - Ptmp;        /* QA+1 */
         a32_QA1[ d-k-1 ] =  Qtmp - Ptmp;        /* QA+1 */
     }
+#endif
 
     /* Convert int32 coefficients to Q12 int16 coefs */
     silk_LPC_fit( a_Q12, a32_QA1, 12, QA + 1, d );

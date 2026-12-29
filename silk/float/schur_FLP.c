@@ -31,6 +31,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FLP.h"
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/schur_FLP_neon.h"
+#endif
+
 silk_float silk_schur_FLP(                  /* O    returns residual energy                                     */
     silk_float          refl_coef[],        /* O    reflection coefficients (length order)                      */
     const silk_float    auto_corr[],        /* I    autocorrelation sequence (length order+1)                   */
@@ -42,6 +46,11 @@ silk_float silk_schur_FLP(                  /* O    returns residual energy     
     double Ctmp1, Ctmp2, rc_tmp;
 
     celt_assert( order >= 0 && order <= SILK_MAX_ORDER_LPC );
+
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* two steps of the recursion at a time */
+    if( ( order & 1 ) == 0 ) return schur_neon( refl_coef, NULL, auto_corr, order );
+#endif
 
     /* Copy correlations */
     k = 0;

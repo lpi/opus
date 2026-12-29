@@ -30,6 +30,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "main.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/NLSF2A_four_neon.h"
+#endif
 
 /* Limit, stabilize, convert and quantize NLSFs */
 void silk_process_NLSFs(
@@ -87,6 +90,26 @@ void silk_process_NLSFs(
 
     silk_NLSF_encode( psEncC->indices.NLSFIndices, pNLSF_Q15, psEncC->psNLSF_CB, pNLSFW_QW,
         NLSF_mu_Q20, psEncC->NLSF_MSVQ_Survivors, psEncC->indices.signalType );
+
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* both conversions below at once */
+    if( doInterpolate ) {
+        int32x4_t NLSF[ MAX_LPC_ORDER ], a_Q12[ MAX_LPC_ORDER ];
+        silk_interpolate( pNLSF0_temp_Q15, prev_NLSFq_Q15, pNLSF_Q15,
+            psEncC->indices.NLSFInterpCoef_Q2, psEncC->predictLPCOrder );
+        for( i = 0; i < psEncC->predictLPCOrder; i++ ) {
+            NLSF[ i ] = vsetq_lane_s32( pNLSF0_temp_Q15[ i ], vdupq_n_s32( pNLSF_Q15[ i ] ), 0 );
+        }
+        /* lane 0: first half, the others: second half */
+        if( vminvq_u32( nlsf2a_four_neon( a_Q12, NLSF, psEncC->predictLPCOrder ) ) != 0 ) {
+            for( i = 0; i < psEncC->predictLPCOrder; i++ ) {
+                PredCoef_Q12[ 0 ][ i ] = (opus_int16)vgetq_lane_s32( a_Q12[ i ], 0 );
+                PredCoef_Q12[ 1 ][ i ] = (opus_int16)vgetq_lane_s32( a_Q12[ i ], 1 );
+            }
+            return;
+        }
+    }
+#endif
 
     /* Convert quantized NLSFs back to LPC coefficients */
     silk_NLSF2A( PredCoef_Q12[ 1 ], pNLSF_Q15, psEncC->predictLPCOrder, psEncC->arch );

@@ -32,6 +32,15 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <stdlib.h>
 #include "main_FLP.h"
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/LPC_analysis_filter_FLP_neon.h"
+#define LPC_ANALYSIS_START( order ) lpc_analysis_neon( r_LPC, PredCoef, s, length, order )
+#else
+#ifdef OPUS_FAST
+#define LPC_ANALYSIS_START( order ) ( order )
+#endif
+#endif
+
 /************************************************/
 /* LPC analysis filter                          */
 /* NB! State is kept internally and the         */
@@ -51,7 +60,11 @@ static OPUS_INLINE void silk_LPC_analysis_filter16_FLP(
     silk_float LPC_pred;
     const silk_float *s_ptr;
 
+#ifdef OPUS_FAST
+    for( ix = LPC_ANALYSIS_START( 16 ); ix < length; ix++ ) {
+#else
     for( ix = 16; ix < length; ix++ ) {
+#endif
         s_ptr = &s[ix - 1];
 
         /* short-term prediction */
@@ -89,7 +102,11 @@ static OPUS_INLINE void silk_LPC_analysis_filter12_FLP(
     silk_float LPC_pred;
     const silk_float *s_ptr;
 
+#ifdef OPUS_FAST
+    for( ix = LPC_ANALYSIS_START( 12 ); ix < length; ix++ ) {
+#else
     for( ix = 12; ix < length; ix++ ) {
+#endif
         s_ptr = &s[ix - 1];
 
         /* short-term prediction */
@@ -123,7 +140,11 @@ static OPUS_INLINE void silk_LPC_analysis_filter10_FLP(
     silk_float LPC_pred;
     const silk_float *s_ptr;
 
+#ifdef OPUS_FAST
+    for( ix = LPC_ANALYSIS_START( 10 ); ix < length; ix++ ) {
+#else
     for( ix = 10; ix < length; ix++ ) {
+#endif
         s_ptr = &s[ix - 1];
 
         /* short-term prediction */
@@ -155,7 +176,11 @@ static OPUS_INLINE void silk_LPC_analysis_filter8_FLP(
     silk_float LPC_pred;
     const silk_float *s_ptr;
 
+#ifdef OPUS_FAST
+    for( ix = LPC_ANALYSIS_START( 8 ); ix < length; ix++ ) {
+#else
     for( ix = 8; ix < length; ix++ ) {
+#endif
         s_ptr = &s[ix - 1];
 
         /* short-term prediction */
@@ -185,7 +210,11 @@ static OPUS_INLINE void silk_LPC_analysis_filter6_FLP(
     silk_float LPC_pred;
     const silk_float *s_ptr;
 
+#ifdef OPUS_FAST
+    for( ix = LPC_ANALYSIS_START( 6 ); ix < length; ix++ ) {
+#else
     for( ix = 6; ix < length; ix++ ) {
+#endif
         s_ptr = &s[ix - 1];
 
         /* short-term prediction */

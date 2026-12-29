@@ -297,7 +297,7 @@ static inline mm256i_emu mm256_cvtps_epi32(mm256_emu a) {
 #endif /* __AVX2__ */
 
 /* In case we don't have FMA, make it a mul and an add. */
-#if !(defined(__FMA__) && defined(__AVX__))
+#if !(defined(__FMA__) && defined(__AVX__)) || defined(OPUS_X86_COPY_AVX2) /* clang has FMA with AVX-512 */
 #define _mm256_fmadd_ps(a,b,c) _mm256_add_ps(_mm256_mul_ps(a, b), c)
 #define _mm_fmadd_ps(a,b,c) _mm_add_ps(_mm_mul_ps(a, b), c)
 #endif
@@ -316,15 +316,27 @@ static inline __m256 exp8_approx(__m256 X)
    __m256i I;
    X = _mm256_mul_ps(X, log2_E);
    X = _mm256_max_ps(min_in, _mm256_min_ps(max_in, X));
+#ifdef OPUS_X86_COPY_AVX2
+   /* the floor of the SSE2 code (mm_floor_ps above), which is one too low on some integers */
+   XF = _mm256_cvtepi32_ps(_mm256_cvtps_epi32(_mm256_sub_ps(X, _mm256_set1_ps(0.5f))));
+#else
    XF = _mm256_floor_ps(X);
+#endif
    I = _mm256_cvtps_epi32(XF);
    X = _mm256_sub_ps(X, XF);
    Y = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(K3, X, K2), X, K1), X, K0);
    I = _mm256_slli_epi32(I, 23);
    Y = _mm256_castsi256_ps(_mm256_add_epi32(I, _mm256_castps_si256(Y)));
+#ifdef OPUS_X86_COPY_AVX2
+   Y = _mm256_and_ps(Y, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)));   /* as exp4_approx() */
+#endif
    return Y;
 }
 
+#ifdef OPUS_X86_COPY_AVX2
+/* the int8 kernels with the bits of the SSE2 code */
+#include "x86/vec_avx2_exact.h"
+#else
 static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len) {
     int i;
    __m256 const127 = _mm256_set1_ps(127.f);
@@ -341,6 +353,7 @@ static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len)
        _mm256_storeu_si256 ((__m256i *)(void*)&x[i], xi);
    }
 }
+#endif
 
 #else
 static inline __m128 exp4_approx(__m128 X)
@@ -558,8 +571,16 @@ static inline void softmax(float *y, const float *x, int N)
 #ifdef __AVX__
 static inline void vec_tanh(float *y, const float *x, int N)
 {
+#ifdef OPUS_FAST
+    int i = 0;
+#ifdef OPUS_X86_COPY_AVX512
+    i = opus_x86_tanh16(y, x, N);
+#endif
+    for (;i<N-7;i+=8)
+#else
     int i;
     for (i=0;i<N-7;i+=8)
+#endif
     {
         __m256 X, Y;
         X = _mm256_loadu_ps(&x[i]);
@@ -574,8 +595,16 @@ static inline void vec_tanh(float *y, const float *x, int N)
 
 static inline void vec_sigmoid(float *y, const float *x, int N)
 {
+#ifdef OPUS_FAST
+    int i = 0;
+#ifdef OPUS_X86_COPY_AVX512
+    i = opus_x86_sigmoid16(y, x, N);
+#endif
+    for (;i<N-7;i+=8)
+#else
     int i;
     for (i=0;i<N-7;i+=8)
+#endif
     {
         __m256 X, Y;
         X = _mm256_loadu_ps(&x[i]);
@@ -671,10 +700,18 @@ static inline mm256i_emu opus_mm256_dpbusds_epi32(mm256i_emu src, mm256i_emu a, 
 #error "No optimizations in vec_avx.h. This should never happen. "
 #endif
 
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/sgemv_avx2.h"
+#endif
+
 static inline void sgemv(float *out, const float *weights, int rows, int cols, int col_stride, const float *x)
 {
   int i, j;
   i=0;
+#ifdef OPUS_X86_COPY_AVX2
+  /* strips of 96, 64 and 32 rows */
+  i = sgemv_strips_avx2(out, weights, rows, cols, col_stride, x);
+#endif
   for (;i<rows-15;i+=16)
   {
      float *y;
@@ -777,6 +814,7 @@ static inline void sparse_sgemv8x4(float *out, const float *weights, const int *
    }
 }
 
+#ifndef OPUS_X86_COPY_AVX2
 static inline void sparse_cgemv8x4(float *_out, const opus_int8 *w, const int *idx, const float *scale, int rows, int cols, const float *_x)
 {
    int i, j;
@@ -877,6 +915,7 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
       _mm256_storeu_ps(&_out[i], vout);
    }
 }
+#endif
 
 #define SCALE (128.f*127.f)
 #define SCALE_1 (1.f/128.f/127.f)

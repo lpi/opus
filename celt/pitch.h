@@ -46,7 +46,12 @@
 #include "mips/pitch_mipsr1.h"
 #endif
 
-#if (defined(OPUS_ARM_ASM) || defined(OPUS_ARM_MAY_HAVE_NEON_INTR))
+#ifdef OPUS_FAST
+/* OPUS_ARM_NEON_EXACT = only the NEON kernels that match the C bit for bit */
+#endif
+#if defined(OPUS_ARM_NEON_EXACT)
+# include "arm/pitch_neon_exact.h"
+#elif (defined(OPUS_ARM_ASM) || defined(OPUS_ARM_MAY_HAVE_NEON_INTR))
 # include "arm/pitch_arm.h"
 #endif
 

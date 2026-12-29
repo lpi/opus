@@ -159,6 +159,12 @@ typedef struct {
     opus_int prev_osce_extended_mode;
 #endif
 #endif
+
+#ifdef OPUS_FAST
+    /* I:   if not NULL, the output goes here as 16-bit samples and samplesOut is not written; one channel only.
+            Set only while opus_decode() runs. */
+    opus_int16 *samplesOut16;
+#endif
 } silk_DecControlStruct;
 
 #endif

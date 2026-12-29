@@ -32,6 +32,14 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <stdlib.h>
 #include "main_FLP.h"
 #include "tuning_parameters.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/schur_FLP_neon.h"
+#include "arm/pitch_window_neon.h"
+#else
+#ifdef OPUS_FAST
+#define pitch_window silk_apply_sine_window_FLP
+#endif
+#endif
 
 void silk_find_pitch_lags_FLP(
     silk_encoder_state_FLP          *psEnc,                             /* I/O  Encoder state FLP                           */
@@ -69,7 +77,11 @@ void silk_find_pitch_lags_FLP(
     /* First LA_LTP samples */
     x_buf_ptr = x_buf + buf_len - psEnc->sCmn.pitch_LPC_win_length;
     Wsig_ptr  = Wsig;
+#ifdef OPUS_FAST
+    pitch_window( Wsig_ptr, x_buf_ptr, 1, psEnc->sCmn.la_pitch );
+#else
     silk_apply_sine_window_FLP( Wsig_ptr, x_buf_ptr, 1, psEnc->sCmn.la_pitch );
+#endif
 
     /* Middle non-windowed samples */
     Wsig_ptr  += psEnc->sCmn.la_pitch;
@@ -79,7 +91,11 @@ void silk_find_pitch_lags_FLP(
     /* Last LA_LTP samples */
     Wsig_ptr  += psEnc->sCmn.pitch_LPC_win_length - ( psEnc->sCmn.la_pitch << 1 );
     x_buf_ptr += psEnc->sCmn.pitch_LPC_win_length - ( psEnc->sCmn.la_pitch << 1 );
+#ifdef OPUS_FAST
+    pitch_window( Wsig_ptr, x_buf_ptr, 2, psEnc->sCmn.la_pitch );
+#else
     silk_apply_sine_window_FLP( Wsig_ptr, x_buf_ptr, 2, psEnc->sCmn.la_pitch );
+#endif
 
     /* Calculate autocorrelation sequence */
     silk_autocorrelation_FLP( auto_corr, Wsig, psEnc->sCmn.pitch_LPC_win_length, psEnc->sCmn.pitchEstimationLPCOrder + 1, arch );
@@ -88,6 +104,21 @@ void silk_find_pitch_lags_FLP(
     auto_corr[ 0 ] += auto_corr[ 0 ] * FIND_PITCH_WHITE_NOISE_FRACTION + 1;
 
     /* Calculate the reflection coefficients using Schur */
+#if defined(OPUS_ARM_NEON_EXACT)
+    if( ( psEnc->sCmn.pitchEstimationLPCOrder & 1 ) == 0 ) {
+        /* and the prediction coefficients below */
+        res_nrg = schur_neon( refl_coef, A, auto_corr, psEnc->sCmn.pitchEstimationLPCOrder );
+    } else
+#endif
+#ifdef OPUS_FAST
+    {
+        res_nrg = silk_schur_FLP( refl_coef, auto_corr, psEnc->sCmn.pitchEstimationLPCOrder );
+        silk_k2a_FLP( A, refl_coef, psEnc->sCmn.pitchEstimationLPCOrder );
+    }
+
+    /* Prediction gain */
+    psEncCtrl->predGain = auto_corr[ 0 ] / silk_max_float( res_nrg, 1.0f );
+#else
     res_nrg = silk_schur_FLP( refl_coef, auto_corr, psEnc->sCmn.pitchEstimationLPCOrder );
 
     /* Prediction gain */
@@ -95,6 +126,7 @@ void silk_find_pitch_lags_FLP(
 
     /* Convert reflection coefficients to prediction coefficients */
     silk_k2a_FLP( A, refl_coef, psEnc->sCmn.pitchEstimationLPCOrder );
+#endif
 
     /* Bandwidth expansion */
     silk_bwexpander_FLP( A, psEnc->sCmn.pitchEstimationLPCOrder, FIND_PITCH_BANDWIDTH_EXPANSION );

@@ -55,6 +55,10 @@ static OPUS_INLINE int16x8_t vmull_high_s8(int8x16_t a, int8x16_t b) {
 #define vmlaq_f32(a,b,c) vfmaq_f32(a,b,c)
 #endif
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/tanh_neon.h"
+#endif
+
 #ifndef LPCNET_TEST
 static inline float32x4_t exp4_approx(float32x4_t x) {
   int32x4_t i;
@@ -170,8 +174,20 @@ static inline void softmax(float *y, const float *x, int N)
 
 static inline void vec_tanh(float *y, const float *x, int N)
 {
+#ifdef OPUS_FAST
+    int i = 0;
+#ifdef TANH16_NEON
+    if (N >= 16)
+    {
+        tanh16_neon(y, x, N/16);
+        i = N&~15;
+    }
+#endif
+    for (;i<N-3;i+=4)
+#else
     int i;
     for (i=0;i<N-3;i+=4)
+#endif
     {
         float32x4_t X, Y;
         X = vld1q_f32(&x[i]);
@@ -205,10 +221,58 @@ static inline void vec_sigmoid(float *y, const float *x, int N)
 }
 #endif
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/sgemv_neon.h"
+
+/* K vectors of rows at a time. Each output still sums its columns in
+   order with one fused multiply-add each (what vmlaq_f32 compiles to), but the
+   weights are read nearly in memory order and x once per four columns. */
+#define SGEMV_STRIP(K, out, weights, cols, col_stride, x) do { \
+    float32x4_t y_[K]; \
+    const float *w_ = (weights); \
+    int j_, k_; \
+    for (k_=0;k_<(K);k_++) y_[k_] = vdupq_n_f32(0); \
+    for (j_=0;j_<(cols)-3;j_+=4) { \
+        const float32x4_t x_ = vld1q_f32(&(x)[j_]); \
+        _Pragma("GCC unroll 24") \
+        for (k_=0;k_<(K);k_++) y_[k_] = vfmaq_laneq_f32(y_[k_], vld1q_f32(&w_[4*k_]), x_, 0); \
+        w_ += (col_stride); \
+        _Pragma("GCC unroll 24") \
+        for (k_=0;k_<(K);k_++) y_[k_] = vfmaq_laneq_f32(y_[k_], vld1q_f32(&w_[4*k_]), x_, 1); \
+        w_ += (col_stride); \
+        _Pragma("GCC unroll 24") \
+        for (k_=0;k_<(K);k_++) y_[k_] = vfmaq_laneq_f32(y_[k_], vld1q_f32(&w_[4*k_]), x_, 2); \
+        w_ += (col_stride); \
+        _Pragma("GCC unroll 24") \
+        for (k_=0;k_<(K);k_++) y_[k_] = vfmaq_laneq_f32(y_[k_], vld1q_f32(&w_[4*k_]), x_, 3); \
+        w_ += (col_stride); \
+    } \
+    for (;j_<(cols);j_++) { \
+        const float32x4_t x_ = vld1q_dup_f32(&(x)[j_]); \
+        _Pragma("GCC unroll 24") \
+        for (k_=0;k_<(K);k_++) y_[k_] = vfmaq_f32(y_[k_], vld1q_f32(&w_[4*k_]), x_); \
+        w_ += (col_stride); \
+    } \
+    _Pragma("GCC unroll 24") \
+    for (k_=0;k_<(K);k_++) vst1q_f32(&(out)[4*k_], y_[k_]); \
+} while (0)
+#endif
+
 static inline void sgemv16x1(float *out, const float *weights, int rows, int cols, int col_stride, const float *x)
 {
+#ifdef OPUS_FAST
+    int i = 0, j;
+#if defined(OPUS_ARM_NEON_EXACT)
+    for (;i<rows-95;i+=96) sgemv_strip96(&out[i], &weights[i], cols, col_stride, x);
+    for (;i<rows-63;i+=64) sgemv_strip64(&out[i], &weights[i], cols, col_stride, x);
+    for (;i<rows-47;i+=48) SGEMV_STRIP(12, &out[i], &weights[i], cols, col_stride, x);
+    for (;i<rows-31;i+=32) SGEMV_STRIP(8, &out[i], &weights[i], cols, col_stride, x);
+#endif
+    for (;i<rows;i+=16)
+#else
     int i, j;
     for (i=0;i<rows;i+=16)
+#endif
     {
 	float * restrict y = &out[i];
 
@@ -284,8 +348,56 @@ static inline void sgemv8x1(float *out, const float *weights, int rows, int cols
     }
 }
 
+#if defined(OPUS_ARM_NEON_EXACT)
+static inline float sfma(float y, float w, float x)
+{
+   __asm__("fmadd %s0, %s1, %s2, %s0" : "+w" (y) : "w" (w), "w" (x));
+   return y;
+}
+
+/* any number of rows. Every row is still its own chain of fused
+   multiply-adds over the columns in order, as in the C loop of sgemv(), but the
+   chains run side by side: the last rows that do not fill a vector are done
+   as the last four rows (some of them twice, with the same result), and two or
+   three rows in all as interleaved scalars. Not for one row: clang vectorises
+   that C loop into separate multiplies and adds, gcc fuses them. */
+static inline void sgemv_any(float *out, const float *weights, int rows, int cols, int col_stride, const float *x)
+{
+   int i = 0, j;
+   if (rows < 4) {
+      const float *w = weights;
+      const int last = rows-1;
+      float y0 = 0, y1 = 0, y2 = 0;
+      for (j=0;j<cols;j++, w += col_stride) {
+         y0 = sfma(y0, w[0], x[j]);
+         y1 = sfma(y1, w[1], x[j]);
+         y2 = sfma(y2, w[last], x[j]);
+      }
+      out[0] = y0;
+      out[1] = y1;
+      out[last] = y2;
+      return;
+   }
+   for (;i<rows-95;i+=96) sgemv_strip96(&out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-63;i+=64) sgemv_strip64(&out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-47;i+=48) SGEMV_STRIP(12, &out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-31;i+=32) SGEMV_STRIP(8, &out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-19;i+=20) SGEMV_STRIP(5, &out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-15;i+=16) SGEMV_STRIP(4, &out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-7;i+=8) SGEMV_STRIP(2, &out[i], &weights[i], cols, col_stride, x);
+   for (;i<rows-3;i+=4) SGEMV_STRIP(1, &out[i], &weights[i], cols, col_stride, x);
+   if (i < rows) SGEMV_STRIP(1, &out[rows-4], &weights[rows-4], cols, col_stride, x);
+}
+#endif
+
 static inline void sgemv(float *out, const float *weights, int rows, int cols, int col_stride, const float *x)
 {
+#if defined(OPUS_ARM_NEON_EXACT)
+   if ((rows&0xf) != 0 && rows > 1) {
+      sgemv_any(out, weights, rows, cols, col_stride, x);
+      return;
+   }
+#endif
    if ((rows&0xf) == 0) sgemv16x1(out, weights, rows, cols, col_stride, x);
    else if ((rows&0x7) == 0) sgemv8x1(out, weights, rows, cols, col_stride, x);
    else {
@@ -365,6 +477,27 @@ static inline void sparse_sgemv8x4(float *out, const float *w, const int *idx, i
 #define MAX_INPUTS 2048
 #define MAX_OUTPUTS 8192
 
+#ifdef OPUS_FAST
+/* with run-time dispatch only dnn/arm/vec_neon_dotprod.c uses the dot
+   product, even where the compiler's baseline has it (macOS), so that the
+   fallback is the same code everywhere. */
+#if __ARM_FEATURE_DOTPROD && (!defined(OPUS_ARM_DOTPROD_DISPATCH) || defined(OPUS_ARM_DOTPROD_KERNELS))
+#define VEC_NEON_DOTPROD 1
+#else
+#define VEC_NEON_DOTPROD 0
+#endif
+
+#if VEC_NEON_DOTPROD
+static inline int32x4_t vdotprod(int32x4_t acc, int8x16_t a, int8x16_t b) {
+  return vdotq_s32(acc, a, b);
+}
+#else
+static inline int32x4_t vdotprod(int32x4_t acc, int8x16_t a, int8x16_t b)
+{
+  return vpadalq_s16(acc, vpaddq_s16(vmull_s8(vget_low_s8(a), vget_low_s8(b)),  vmull_high_s8(a, b)));
+}
+#endif
+#else
 #if __ARM_FEATURE_DOTPROD
 static inline int32x4_t vdotprod(int32x4_t acc, int8x16_t a, int8x16_t b) {
   return vdotq_s32(acc, a, b);
@@ -374,6 +507,7 @@ static inline int32x4_t vdotprod(int32x4_t acc, int8x16_t a, int8x16_t b)
 {
   return vpadalq_s16(acc, vpaddq_s16(vmull_s8(vget_low_s8(a), vget_low_s8(b)),  vmull_high_s8(a, b)));
 }
+#endif
 #endif
 
 static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale, int rows, int cols, const float *_x)
@@ -399,6 +533,24 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
       acc2 = vdupq_n_s32(0);
       acc3 = vdupq_n_s32(0);
       j=0;
+#ifdef OPUS_FAST
+#if VEC_NEON_DOTPROD
+      /* x by element, one load of x per 16 columns instead of four. */
+      for (;j<cols-15;j+=16)
+      {
+         const int8x16_t vx = vld1q_s8(&x[j]);
+         acc0 = vdotq_laneq_s32(acc0, vld1q_s8(w), vx, 0);
+         acc1 = vdotq_laneq_s32(acc1, vld1q_s8(&w[16]), vx, 0);
+         acc2 = vdotq_laneq_s32(acc2, vld1q_s8(&w[32]), vx, 1);
+         acc3 = vdotq_laneq_s32(acc3, vld1q_s8(&w[48]), vx, 1);
+         acc0 = vdotq_laneq_s32(acc0, vld1q_s8(&w[64]), vx, 2);
+         acc1 = vdotq_laneq_s32(acc1, vld1q_s8(&w[80]), vx, 2);
+         acc2 = vdotq_laneq_s32(acc2, vld1q_s8(&w[96]), vx, 3);
+         acc3 = vdotq_laneq_s32(acc3, vld1q_s8(&w[112]), vx, 3);
+         w += 128;
+      }
+#endif
+#endif
       for (;j<cols-4;j+=8)
       {
          int8x16_t vw0, vw1, vw2, vw3, vx0, vx1;

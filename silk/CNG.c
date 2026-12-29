@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 #include "stack_alloc.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/decoder_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/decoder_avx2.h"
+#endif
 
 /* Generates excitation for CNG LPC synthesis */
 static OPUS_INLINE void silk_CNG_exc(
@@ -49,7 +54,33 @@ static OPUS_INLINE void silk_CNG_exc(
     }
 
     seed = *rand_seed;
+#ifdef OPUS_FAST
+    i = 0;
+#ifdef OPUS_X86_COPY_AVX2
+    i = length & ~7;
+    seed = silk_CNG_exc_avx2( exc_Q14, exc_buf_Q14, i, seed, exc_mask );
+#else
+    if( length >= 4 ) {
+        /* four steps of silk_RAND() at once, seed -> a^4 * seed + c * ( a^3 + a^2 + a + 1 ), on four seeds in a row */
+        const opus_uint32 a = RAND_MULTIPLIER, a2 = a * a, a4 = a2 * a2, c4 = (opus_uint32)RAND_INCREMENT * ( a2 * a + a2 + a + 1 );
+        opus_uint32 s0 = (opus_uint32)silk_RAND( seed ), s1 = (opus_uint32)silk_RAND( s0 ), s2 = (opus_uint32)silk_RAND( s1 ), s3 = (opus_uint32)silk_RAND( s2 );
+        for( ; i < length - 3; i += 4 ) {
+            exc_Q14[ i + 0 ] = exc_buf_Q14[ ( s0 >> 24 ) & exc_mask ];
+            exc_Q14[ i + 1 ] = exc_buf_Q14[ ( s1 >> 24 ) & exc_mask ];
+            exc_Q14[ i + 2 ] = exc_buf_Q14[ ( s2 >> 24 ) & exc_mask ];
+            exc_Q14[ i + 3 ] = exc_buf_Q14[ ( s3 >> 24 ) & exc_mask ];
+            seed = (opus_int32)s3;
+            s0 = s0 * a4 + c4;
+            s1 = s1 * a4 + c4;
+            s2 = s2 * a4 + c4;
+            s3 = s3 * a4 + c4;
+        }
+    }
+#endif
+    for( ; i < length; i++ ) {
+#else
     for( i = 0; i < length; i++ ) {
+#endif
         seed = silk_RAND( seed );
         idx = (opus_int)( silk_RSHIFT( seed, 24 ) & exc_mask );
         silk_assert( idx >= 0 );
@@ -128,6 +159,10 @@ void silk_CNG(
     /* Add CNG when packet is lost or during DTX */
     if( psDec->lossCnt ) {
         VARDECL( opus_int32, CNG_sig_Q14 );
+#ifdef OPUS_ARM_NEON_EXACT
+        VARDECL( opus_int32, CNG_exc_Q14 );
+        VARDECL( opus_int16, CNG_out );
+#endif
         ALLOC( CNG_sig_Q14, length + MAX_LPC_ORDER, opus_int32 );
 
         /* Generate CNG excitation */
@@ -151,7 +186,32 @@ void silk_CNG(
         /* Generate CNG signal, by synthesis filtering */
         silk_memcpy( CNG_sig_Q14, psCNG->CNG_synth_state, MAX_LPC_ORDER * sizeof( opus_int32 ) );
         celt_assert( psDec->LPC_order == 10 || psDec->LPC_order == 16 );
+#ifdef OPUS_FAST
+        i = 0;
+#ifdef OPUS_ARM_NEON_EXACT /* the C loop only when something may saturate */
+        ALLOC( CNG_exc_Q14, length, opus_int32 );
+        ALLOC( CNG_out, length, opus_int16 );
+        silk_memcpy( CNG_exc_Q14, &CNG_sig_Q14[ MAX_LPC_ORDER ], length * sizeof( opus_int32 ) );
+        if( silk_LPC_synthesis_neon( &CNG_sig_Q14[ MAX_LPC_ORDER ], CNG_exc_Q14, A_Q12, psDec->LPC_order, gain_Q10, CNG_out, length & ~3 ) ) {
+            for( ; i < ( length & ~3 ); i++ ) frame[ i ] = (opus_int16)silk_ADD_SAT16( frame[ i ], CNG_out[ i ] );
+        } else {
+            silk_memcpy( &CNG_sig_Q14[ MAX_LPC_ORDER ], CNG_exc_Q14, length * sizeof( opus_int32 ) );
+        }
+#endif
+        for( ; i < length; i++ ) {
+#else
         for( i = 0; i < length; i++ ) {
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+            /* a subframe at a time; by the C only where something may saturate */
+            if( i % MAX_SUB_FRAME_LENGTH == 0 ) {
+                const opus_int n = silk_min_int( MAX_SUB_FRAME_LENGTH, length - i );
+                if( silk_CNG_synthesis_avx2( &CNG_sig_Q14[ MAX_LPC_ORDER + i ], A_Q12, psDec->LPC_order, gain_Q10, &frame[ i ], n ) ) {
+                    i += n - 1;
+                    continue;
+                }
+            }
+#endif
             /* Avoids introducing a bias because silk_SMLAWB() always rounds to -inf */
             LPC_pred_Q10 = silk_RSHIFT( psDec->LPC_order, 1 );
             LPC_pred_Q10 = silk_SMLAWB( LPC_pred_Q10, CNG_sig_Q14[ MAX_LPC_ORDER + i -  1 ], A_Q12[ 0 ] );

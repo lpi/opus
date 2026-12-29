@@ -34,6 +34,13 @@ POSSIBILITY OF SUCH DAMAGE.
  **********************************************************************/
 
 #include "main_FLP.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/inner_products_neon.h"
+#define MAX_L     ( SUB_FRAME_LENGTH_MS * MAX_FS_KHZ )
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/inner_products_avx2.h"
+#define MAX_L     ( SUB_FRAME_LENGTH_MS * MAX_FS_KHZ )
+#endif
 
 /* Calculates correlation vector X'*t */
 void silk_corrVector_FLP(
@@ -48,6 +55,32 @@ void silk_corrVector_FLP(
     opus_int lag;
     const silk_float *ptr1;
 
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* all lags at once */
+    if( L <= MAX_L && Order == LTP_ORDER ) {
+        double xd[ MAX_L + LTP_ORDER ], td[ MAX_L ], r[ LTP_ORDER + 1 ];
+        ip_to_double( xd, x, L + Order - 1 );
+        xd[ L + Order - 1 ] = 0;
+        ip_to_double( td, t, L );
+        ip_offsets( r, td, xd, L, Order );
+        for( lag = 0; lag < Order; lag++ ) {
+            Xt[ lag ] = (silk_float)r[ Order - 1 - lag ];
+        }
+        return;
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* all lags at once */
+    if( L <= MAX_L && Order == LTP_ORDER ) {
+        double xd[ MAX_L + LTP_ORDER - 1 + IP_PAD ], td[ MAX_L + IP_PAD ], r[ LTP_ORDER + IP_PAD ];
+        ip_to_double( xd, x, L + Order - 1 );
+        ip_to_double( td, t, L );
+        ip_offsets( r, td, xd, L, Order );
+        for( lag = 0; lag < Order; lag++ ) {
+            Xt[ lag ] = (silk_float)r[ Order - 1 - lag ];
+        }
+        return;
+    }
+#endif
     ptr1 = &x[ Order - 1 ];                     /* Points to first sample of column 0 of X: X[:,0] */
     for( lag = 0; lag < Order; lag++ ) {
         /* Calculate X[:,lag]'*t */
@@ -67,10 +100,41 @@ void silk_corrMatrix_FLP(
 {
     opus_int j, lag;
     double  energy;
+#ifdef OPUS_FAST
+    const silk_float *ptr1, *ptr2;
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* column 0 with every column at once; r[ Order - 1 - lag ] is X[:,0]'*X[:,lag] */
+    double r[ LTP_ORDER + 1 ];
+    const opus_int have_r = L <= MAX_L && Order == LTP_ORDER;
+    if( have_r ) {
+        double xd[ MAX_L + LTP_ORDER ];
+        ip_to_double( xd, x, L + Order - 1 );
+        xd[ L + Order - 1 ] = 0;
+        ip_offsets( r, &xd[ Order - 1 ], xd, L, Order );
+    }
+#define COLUMN_0( lag, other ) ( have_r ? r[ Order - 1 - ( lag ) ] : ( other ) )
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* column 0 with every column at once; r[ Order - 1 - lag ] is X[:,0]'*X[:,lag] */
+    double r[ LTP_ORDER + IP_PAD ];
+    const opus_int have_r = L <= MAX_L && Order == LTP_ORDER;
+    if( have_r ) {
+        double xd[ MAX_L + LTP_ORDER - 1 + IP_PAD ];
+        ip_to_double( xd, x, L + Order - 1 );
+        ip_offsets( r, &xd[ Order - 1 ], xd, L, Order );
+    }
+#define COLUMN_0( lag, other ) ( have_r ? r[ Order - 1 - ( lag ) ] : ( other ) )
+#else
+#define COLUMN_0( lag, other ) ( other )
+#endif
+
+    ptr1 = &x[ Order - 1 ];                     /* First sample of column 0 of X */
+    energy = COLUMN_0( 0, silk_energy_FLP( ptr1, L ) );  /* X[:,0]'*X[:,0] */
+#else
     const silk_float *ptr1, *ptr2;
 
     ptr1 = &x[ Order - 1 ];                     /* First sample of column 0 of X */
     energy = silk_energy_FLP( ptr1, L );  /* X[:,0]'*X[:,0] */
+#endif
     matrix_ptr( XX, 0, 0, Order ) = ( silk_float )energy;
     for( j = 1; j < Order; j++ ) {
         /* Calculate X[:,j]'*X[:,j] */
@@ -81,7 +145,11 @@ void silk_corrMatrix_FLP(
     ptr2 = &x[ Order - 2 ];                     /* First sample of column 1 of X */
     for( lag = 1; lag < Order; lag++ ) {
         /* Calculate X[:,0]'*X[:,lag] */
+#ifdef OPUS_FAST
+        energy = COLUMN_0( lag, silk_inner_product_FLP( ptr1, ptr2, L, arch ) );
+#else
         energy = silk_inner_product_FLP( ptr1, ptr2, L, arch );
+#endif
         matrix_ptr( XX, lag, 0, Order ) = ( silk_float )energy;
         matrix_ptr( XX, 0, lag, Order ) = ( silk_float )energy;
         /* Calculate X[:,j]'*X[:,j + lag] */

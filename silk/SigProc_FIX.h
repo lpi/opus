@@ -413,9 +413,16 @@ static OPUS_INLINE opus_int32 silk_ROR32( opus_int32 a32, opus_int rot )
 #endif
 
 /* Useful Macros that can be adjusted to other platforms */
+#ifdef OPUS_X86_COPY_AVX2
+#include "os_support.h"
+#define silk_memcpy(dest, src, size)        opus_copy_avx2((dest), (src), (size))
+#define silk_memset(dest, src, size)        opus_set_avx2((dest), (src), (size))
+#define silk_memmove(dest, src, size)       opus_move_avx2((dest), (src), (size))
+#else
 #define silk_memcpy(dest, src, size)        memcpy((dest), (src), (size))
 #define silk_memset(dest, src, size)        memset((dest), (src), (size))
 #define silk_memmove(dest, src, size)       memmove((dest), (src), (size))
+#endif
 
 /* Fixed point macros */
 

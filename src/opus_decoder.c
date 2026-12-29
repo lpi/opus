@@ -365,6 +365,12 @@ static int opus_decode_frame(OpusDecoder *st, const unsigned char *data,
       }
    }
 
+#ifdef OPUS_FAST
+   /* opus_decode16() asks for 16-bit samples, which only SILK has */
+   if (mode != MODE_SILK_ONLY)
+      st->DecControl.samplesOut16 = NULL;
+#endif
+
    /* In fixed-point, we can tell CELT to do the accumulation on top of the
       SILK PCM buffer. This saves some stack space. */
    celt_accum = (mode != MODE_CELT_ONLY);
@@ -482,6 +488,9 @@ static int opus_decode_frame(OpusDecoder *st, const unsigned char *data,
               /* PLC failure should not be fatal. Only fill what is left of
                  the frame since pcm_ptr has already been advanced. */
               silk_frame_size = frame_size - decoded_samples;
+#ifdef OPUS_FAST
+              st->DecControl.samplesOut16 = NULL;
+#endif
               for (i=0;i<silk_frame_size*st->channels;i++)
                  pcm_ptr[i] = 0;
            } else {
@@ -543,6 +552,15 @@ static int opus_decode_frame(OpusDecoder *st, const unsigned char *data,
    {
       transition = 0;
       pcm_transition_silk_size=ALLOC_NONE;
+#ifdef OPUS_FAST
+      if (st->DecControl.samplesOut16 != NULL)
+      {
+         /* The CELT frame is mixed in below, so the output is needed in pcm after all */
+         for (i=0;i<frame_size;i++)
+            pcm[i] = INT16TORES(st->DecControl.samplesOut16[i]);
+         st->DecControl.samplesOut16 = NULL;
+      }
+#endif
    }
 
    ALLOC(pcm_transition_silk, pcm_transition_silk_size, opus_res);
@@ -806,6 +824,10 @@ int opus_decode_native(OpusDecoder *st, const unsigned char *data,
    }
    if (count<0)
       return count;
+#ifdef OPUS_FAST
+   if (count != 1)
+      st->DecControl.samplesOut16 = NULL;
+#endif
    opus_extension_iterator_init(&iter, padding, padding_len, count);
 
    data += offset;
@@ -885,7 +907,13 @@ int opus_decode_native(OpusDecoder *st, const unsigned char *data,
    if (OPUS_CHECK_ARRAY(pcm, nb_samples*st->channels))
       OPUS_PRINT_INT(nb_samples);
 #ifndef FIXED_POINT
+#ifdef OPUS_FAST
+   if (soft_clip && st->DecControl.samplesOut16 != NULL)
+      st->softclip_mem[0]=0; /* what it does for samples within -1..+1 after a zero */
+   else if (soft_clip)
+#else
    if (soft_clip)
+#endif
       opus_pcm_soft_clip_impl(pcm, nb_samples, st->channels, st->softclip_mem, st->arch);
    else
       st->softclip_mem[0]=st->softclip_mem[1]=0;
@@ -893,10 +921,39 @@ int opus_decode_native(OpusDecoder *st, const unsigned char *data,
    return nb_samples;
 }
 
+#ifdef OPUS_FAST
 #ifdef FIXED_POINT
 #define OPTIONAL_CLIP 0
 #else
 #define OPTIONAL_CLIP 1
+#endif
+
+#ifndef FIXED_POINT
+/* opus_decode_native() with 16-bit output. SILK's samples are 16 bits: they became floats, were found not to clip and became the
+   same 16 bits again. If nothing else can touch them (SILK before and now, one channel, no gain, no clipping that goes on from the last
+   frame) SILK writes them to pcm itself. For what is known only later opus_decode_frame() goes back to floats: it clears samplesOut16. */
+static int opus_decode16(OpusDecoder *st, const unsigned char *data, opus_int32 len, opus_res *out, opus_int16 *pcm, int frame_size,
+      int decode_fec, const OpusDRED *dred, opus_int32 dred_offset)
+{
+   int ret;
+   /* A loss longer than the last packet's frames is concealed in several steps, each into the next part of the float buffer */
+   int one_frame = (len != 0 && data != NULL) || frame_size <= st->frame_size;
+   if (one_frame && st->channels == 1 && !decode_fec && (frame_size == st->Fs/50 || frame_size == st->Fs/100) && st->decode_gain == 0
+       && st->softclip_mem[0] == 0 && st->prev_mode == MODE_SILK_ONLY && !st->prev_redundancy)
+      st->DecControl.samplesOut16 = pcm;
+   ret = opus_decode_native(st, data, len, out, frame_size, decode_fec, 0, NULL, 1, dred, dred_offset);
+   if (ret > 0 && st->DecControl.samplesOut16 == NULL)
+      celt_float2int16(out, pcm, ret*st->channels, st->arch);
+   st->DecControl.samplesOut16 = NULL;
+   return ret;
+}
+#endif
+#else
+#ifdef FIXED_POINT
+#define OPTIONAL_CLIP 0
+#else
+#define OPTIONAL_CLIP 1
+#endif
 #endif
 
 #if defined(FIXED_POINT) && !defined(ENABLE_RES24)
@@ -932,6 +989,19 @@ int opus_decode(OpusDecoder *st, const unsigned char *data,
        celt_assert(st->channels == 1 || st->channels == 2);
        ALLOC(out, frame_size*st->channels, opus_res);
 
+#ifdef OPUS_FAST
+# if defined(FIXED_POINT)
+       ret = opus_decode_native(st, data, len, out, frame_size, decode_fec, 0, NULL, OPTIONAL_CLIP, NULL, 0);
+       if (ret > 0)
+       {
+          int i;
+          for (i=0;i<ret*st->channels;i++)
+             pcm[i] = RES2INT16(out[i]);
+       }
+# else
+       ret = opus_decode16(st, data, len, out, pcm, frame_size, decode_fec, NULL, 0);
+# endif
+#else
        ret = opus_decode_native(st, data, len, out, frame_size, decode_fec, 0, NULL, OPTIONAL_CLIP, NULL, 0);
        if (ret > 0)
        {
@@ -943,6 +1013,7 @@ int opus_decode(OpusDecoder *st, const unsigned char *data,
           celt_float2int16(out, pcm, ret*st->channels, st->arch);
 # endif
        }
+#endif
        RESTORE_STACK;
        return ret;
 }
@@ -1632,7 +1703,11 @@ int opus_decoder_dred_decode(OpusDecoder *st, const OpusDRED *dred, opus_int32 d
 {
 #ifdef ENABLE_DRED
    VARDECL(float, out);
+#ifdef OPUS_FAST
+   int ret;
+#else
    int ret, i;
+#endif
    ALLOC_STACK;
    if(frame_size<=0)
    {
@@ -1643,12 +1718,26 @@ int opus_decoder_dred_decode(OpusDecoder *st, const OpusDRED *dred, opus_int32 d
    celt_assert(st->channels == 1 || st->channels == 2);
    ALLOC(out, frame_size*st->channels, float);
 
+#ifdef OPUS_FAST
+#ifndef FIXED_POINT
+   ret = opus_decode16(st, NULL, 0, out, pcm, frame_size, 0, dred, dred_offset);
+#else
+   ret = opus_decode_native(st, NULL, 0, out, frame_size, 0, 0, NULL, 1, dred, dred_offset);
+   if (ret > 0)
+   {
+      int i;
+      for (i=0;i<ret*st->channels;i++)
+         pcm[i] = RES2INT16(out[i]);
+   }
+#endif
+#else
    ret = opus_decode_native(st, NULL, 0, out, frame_size, 0, 0, NULL, 1, dred, dred_offset);
    if (ret > 0)
    {
       for (i=0;i<ret*st->channels;i++)
          pcm[i] = RES2INT16(out[i]);
    }
+#endif
    RESTORE_STACK;
    return ret;
 #else

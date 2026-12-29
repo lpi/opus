@@ -31,6 +31,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/pulse_coder_avx2.h"
+#endif
+
 /* shell coder; pulse-subframe length is hardcoded */
 
 static OPUS_INLINE void combine_pulses(
@@ -80,6 +84,10 @@ void silk_shell_encoder(
     const opus_int              *pulses0                        /* I    data: nonnegative pulse amplitudes          */
 )
 {
+#ifdef OPUS_X86_COPY_AVX2
+    /* without branches on the splits */
+    shell_encoder_avx2( psRangeEnc, pulses0 );
+#else
     opus_int pulses1[ 8 ], pulses2[ 4 ], pulses3[ 2 ], pulses4[ 1 ];
 
     /* this function operates on one shell code frame of 16 pulses */
@@ -112,6 +120,7 @@ void silk_shell_encoder(
     encode_split( psRangeEnc, pulses1[  6 ], pulses2[ 3 ], silk_shell_code_table1 );
     encode_split( psRangeEnc, pulses0[ 12 ], pulses1[ 6 ], silk_shell_code_table0 );
     encode_split( psRangeEnc, pulses0[ 14 ], pulses1[ 7 ], silk_shell_code_table0 );
+#endif
 }
 
 
@@ -122,6 +131,10 @@ void silk_shell_decoder(
     const opus_int              pulses4                         /* I    number of pulses per pulse-subframe         */
 )
 {
+#ifdef OPUS_X86_COPY_AVX2
+    /* without branches on splits of up to three pulses */
+    shell_decoder_avx2( pulses0, psRangeDec, pulses4 );
+#else
     opus_int16 pulses3[ 2 ], pulses2[ 4 ], pulses1[ 8 ];
 
     /* this function operates on one shell code frame of 16 pulses */
@@ -148,4 +161,5 @@ void silk_shell_decoder(
     decode_split( &pulses1[  6 ], &pulses1[  7 ], psRangeDec, pulses2[ 3 ], silk_shell_code_table1 );
     decode_split( &pulses0[ 12 ], &pulses0[ 13 ], psRangeDec, pulses1[ 6 ], silk_shell_code_table0 );
     decode_split( &pulses0[ 14 ], &pulses0[ 15 ], psRangeDec, pulses1[ 7 ], silk_shell_code_table0 );
+#endif
 }

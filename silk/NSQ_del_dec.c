@@ -32,6 +32,14 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "main.h"
 #include "stack_alloc.h"
 #include "NSQ.h"
+#ifdef OPUS_X86_COPY_AVX2
+#ifdef OPUS_X86_COPY_AVX512
+#include "x86/NSQ_del_dec_avx512.h"
+#define silk_NSQ_del_dec_avx2 silk_NSQ_del_dec_avx512
+#else
+#include "x86/NSQ_del_dec_avx2.h"
+#endif
+#endif
 
 
 typedef struct {
@@ -144,6 +152,10 @@ void silk_NSQ_del_dec_c(
     NSQ_del_dec_struct  *psDD;
     SAVE_STACK;
 
+#ifdef OPUS_X86_COPY_AVX2
+    if( silk_NSQ_del_dec_avx2( psEncC, NSQ, psIndices, x16, pulses, PredCoef_Q12, LTPCoef_Q14, AR_Q13, HarmShapeGain_Q14, Tilt_Q14, LF_shp_Q14,
+        Gains_Q16, pitchL, Lambda_Q10, LTP_scale_Q14 ) ) return;
+#endif
     /* Set unvoiced lag to the previous one, overwrite later for voiced */
     lag = NSQ->lagPrev;
 

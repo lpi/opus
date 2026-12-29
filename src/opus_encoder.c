@@ -55,6 +55,12 @@
 #else
 #include "float/structs_FLP.h"
 #endif
+#if defined(OPUS_ARM_NEON_EXACT)
+#include <arm_neon.h>
+#include "arm/peak_energy_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/pcm_avx2.h"
+#endif
 #ifdef ENABLE_OSCE_TRAINING_DATA
 #include <stdio.h>
 #endif
@@ -1075,6 +1081,35 @@ int is_digital_silence(const opus_res* pcm, int frame_size, int channels, int ls
 #ifdef MLP_TRAINING
    return 0;
 #endif
+#if defined(OPUS_ARM_NEON_EXACT) && !defined(FIXED_POINT)
+   /* silent if no sample is past the threshold. Not if there is a NaN:
+      then the C's maximum depends on where it is, so let the C decide. */
+   {
+      const int len = frame_size*channels;
+      const float32x4_t limit = vdupq_n_f32((opus_val16) 1 / (1 << lsb_depth));
+      uint32x4_t loud = vdupq_n_u32(0), number = vdupq_n_u32(0xffffffff);
+      int i;
+      for (i=0;i<len-7;i+=8)
+      {
+         const float32x4_t a = vld1q_f32(&pcm[i]), b = vld1q_f32(&pcm[i+4]);
+         loud = vorrq_u32(loud, vorrq_u32(vcagtq_f32(a, limit), vcagtq_f32(b, limit)));
+         number = vandq_u32(number, vandq_u32(vceqq_f32(a, a), vceqq_f32(b, b)));
+      }
+      for (;i<len;i++)
+      {
+         const float32x4_t a = vdupq_n_f32(pcm[i]);
+         loud = vorrq_u32(loud, vcagtq_f32(a, limit));
+         number = vandq_u32(number, vceqq_f32(a, a));
+      }
+      if (vminvq_u32(number) != 0) return vmaxvq_u32(loud) == 0;
+   }
+#elif defined(OPUS_X86_COPY_AVX2) && !defined(FIXED_POINT)
+   /* with a NaN the C's maximum depends on where it is: let the C decide */
+   {
+      const int above = pcm_above_avx2(pcm, frame_size*channels, (opus_val16) 1 / (1 << lsb_depth));
+      if (!(above & 2)) return !above;
+   }
+#endif
    sample_max = celt_maxabs_res(pcm, frame_size*channels);
 
 #ifdef FIXED_POINT
@@ -1086,6 +1121,24 @@ int is_digital_silence(const opus_res* pcm, int frame_size, int channels, int ls
 
    return silence;
 }
+
+#if defined(OPUS_ARM_NEON_EXACT)
+/* whether all samples are at most 100 in size and none is a NaN,
+   which vmaxq_f32 keeps. Then the sum of the squares of up to 120 ms, 2 x 11520
+   samples, is below 1e9 whatever the rounding: no need to compute it. */
+static int opus_is_sane_input(const opus_res *pcm, int len)
+{
+   int i;
+   float32x4_t m = vdupq_n_f32(0), m1 = m;
+   for (i=0;i<len-7;i+=8)
+   {
+      m = vmaxq_f32(m, vabsq_f32(vld1q_f32(&pcm[i])));
+      m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(&pcm[i+4])));
+   }
+   for (;i<len;i++) m = vmaxq_f32(m, vabsq_f32(vdupq_n_f32(pcm[i])));
+   return vmaxvq_f32(vmaxq_f32(m, m1)) <= 100.f;
+}
+#endif
 
 #ifdef FIXED_POINT
 static opus_val32 compute_frame_energy(const opus_res *pcm, int frame_size, int channels, int arch)
@@ -1330,6 +1383,12 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
     {
        if (!is_silence)
        {
+#if !defined(FIXED_POINT) && defined(OPUS_ARM_NEON_EXACT)
+          /* a lower energy need not be known exactly */
+          if (energy_surely_below(pcm, frame_size*st->channels, 0.999f*st->peak_signal_energy))
+             st->peak_signal_energy = 0.999f*st->peak_signal_energy;
+          else
+#endif
           st->peak_signal_energy = MAX32(MULT16_32_Q15(QCONST16(0.999f, 15), st->peak_signal_energy),
                 compute_frame_energy(pcm, frame_size, st->channels, st->arch));
        }
@@ -2057,7 +2116,19 @@ static opus_int32 opus_encode_frame_native(OpusEncoder *st, const opus_res *pcm,
        dc_reject(pcm, 3, &pcm_buf[total_buffer*st->channels], st->hp_mem, frame_size, st->channels, st->Fs);
     }
 #ifndef FIXED_POINT
+#ifdef OPUS_FAST
+    if (float_api
+#if defined(OPUS_ARM_NEON_EXACT)
+        && !opus_is_sane_input(&pcm_buf[total_buffer*st->channels], frame_size*st->channels)
+#elif defined(OPUS_X86_COPY_AVX2)
+        /* if no sample is above 100 and none is a NaN, the sum of the squares of up to 120 ms, 2 x 11520 samples,
+           is below 1e9 whatever the rounding */
+        && pcm_above_avx2(&pcm_buf[total_buffer*st->channels], frame_size*st->channels, 100.f) != 0
+#endif
+        )
+#else
     if (float_api)
+#endif
     {
        opus_val32 sum;
        sum = celt_inner_prod(&pcm_buf[total_buffer*st->channels], &pcm_buf[total_buffer*st->channels], frame_size*st->channels, st->arch);

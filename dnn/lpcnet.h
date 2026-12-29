@@ -131,6 +131,14 @@ int lpcnet_compute_single_frame_features(LPCNetEncState *st, const opus_int16 *p
   */
 int lpcnet_compute_single_frame_features_float(LPCNetEncState *st, const float *pcm, float features[NB_TOTAL_FEATURES], int arch);
 
+#ifdef OPUS_FAST
+/** the function above for two 10-ms frames in a row, faster than two calls.
+  * @param [in] pcm <tt>float *</tt>: 2*LPCNET_FRAME_SIZE speech samples
+  * @param [out] features <tt>float[2*NB_TOTAL_FEATURES]</tt>: the features of both frames
+  */
+void lpcnet_compute_two_frames_features_float(LPCNetEncState *st, const float *pcm, float *features, int arch);
+#endif
+
 /** Gets the size of an <code>LPCNetState</code> structure.
   * @returns The size in bytes.
   */

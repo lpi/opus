@@ -31,6 +31,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 #include "stack_alloc.h"
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/allpass_avx2.h"
+#endif
+
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/halfband_neon.h"
+#endif
 
 /* Silk VAD noise level estimation */
 # if !defined(OPUS_X86_MAY_HAVE_SSE4_1)
@@ -126,6 +133,20 @@ opus_int silk_VAD_GetSA_Q8_c(                                   /* O    Return v
     X_offset[ 3 ] = X_offset[ 2 ] + decimated_framelength2;
     ALLOC( X, X_offset[ 3 ] + decimated_framelength1, opus_int16 );
 
+#ifdef OPUS_X86_COPY_AVX2 /* the three at the same time, coefficients of silk_ana_filt_bank_1() */
+    silk_allpass_bank3( pIn, &psSilk_VAD->AnaState[ 0 ], &psSilk_VAD->AnaState1[ 0 ], &psSilk_VAD->AnaState2[ 0 ],
+        (opus_int16 *const[ 4 ]){ X, &X[ X_offset[ 1 ] ], &X[ X_offset[ 2 ] ], &X[ X_offset[ 3 ] ] }, decimated_framelength1, 65536 - 24290, 5394 << 1 );
+#else
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the first two of the three together, with the coefficients of silk_ana_filt_bank_1() */
+    if( ( decimated_framelength1 & 7 ) == 0 ) {
+        halfband_twice_neon( pIn, &psSilk_VAD->AnaState[ 0 ], X, &X[ X_offset[ 3 ] ],
+            &psSilk_VAD->AnaState1[ 0 ], X, &X[ X_offset[ 2 ] ], 65536 - 24290, 5394 << 1, decimated_framelength1 );
+    } else
+#endif
+#ifdef OPUS_FAST
+    {
+#endif
     /* 0-8 kHz to 0-4 kHz and 4-8 kHz */
     silk_ana_filt_bank_1( pIn, &psSilk_VAD->AnaState[  0 ],
         X, &X[ X_offset[ 3 ] ], psEncC->frame_length );
@@ -133,10 +154,14 @@ opus_int silk_VAD_GetSA_Q8_c(                                   /* O    Return v
     /* 0-4 kHz to 0-2 kHz and 2-4 kHz */
     silk_ana_filt_bank_1( X, &psSilk_VAD->AnaState1[ 0 ],
         X, &X[ X_offset[ 2 ] ], decimated_framelength1 );
+#ifdef OPUS_FAST
+    }
+#endif
 
     /* 0-2 kHz to 0-1 kHz and 1-2 kHz */
     silk_ana_filt_bank_1( X, &psSilk_VAD->AnaState2[ 0 ],
         X, &X[ X_offset[ 1 ] ], decimated_framelength2 );
+#endif
 
     /*********************************************/
     /* HP filter on lowest band (differentiator) */

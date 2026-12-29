@@ -109,12 +109,378 @@ static void print_linear_layer(FILE *fid, const char *name, LinearLayer *layer)
 #include <stdio.h>
 #endif
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/osce_emph_neon.h"
+#include "arm/osce_fnet_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/osce_fnet_avx2.h"
+#endif
+
 #define CLIP(a, min, max) (((a) < (min) ? (min) : (a)) > (max) ? (max) : (a))
 
 extern const WeightArray lacelayers_arrays[];
 extern const WeightArray nolacelayers_arrays[];
 extern const WeightArray bbwenetlayers_arrays[];
 
+#ifdef OPUS_FAST
+/* with the filters in NEON the enhancers take the 16 bit samples. Why not clang: see lace_neon.h */
+#if defined(OPUS_ARM_NEON_EXACT) && !defined(FIXED_POINT) && !defined(__clang__) && !defined(DEBUG_LACE) && !defined(DEBUG_NOLACE) && !defined(DISABLE_LACE)
+#define OSCE_FILTERS_NEON
+typedef opus_int16 osce_in;
+#else
+typedef float osce_in;
+#endif
+
+/* LACE */
+
+#ifndef DISABLE_LACE
+
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/osce_math_neon.h"
+#include "arm/pitch_neon_exact.h"
+#endif
+#ifdef OSCE_FILTERS_NEON
+#include "arm/lace_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2) && !defined(DEBUG_LACE)
+#include "x86/lace_avx2.h"
+#endif
+
+static void compute_lace_numbits_embedding(float *emb, float numbits, int dim, float min_val, float max_val, int logscale)
+{
+    float x;
+    (void) dim;
+
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* same bits, see arm/osce_math_neon.h */
+    static const float scale[8] = {LACE_NUMBITS_SCALE_0, LACE_NUMBITS_SCALE_1, LACE_NUMBITS_SCALE_2, LACE_NUMBITS_SCALE_3,
+        LACE_NUMBITS_SCALE_4, LACE_NUMBITS_SCALE_5, LACE_NUMBITS_SCALE_6, LACE_NUMBITS_SCALE_7};
+    numbits = logscale ? vgetq_lane_f32(osce_log_ps(vdupq_n_f32(numbits), 1), 0) : numbits;
+    x = CLIP(numbits, min_val, max_val) - (max_val + min_val) / 2;
+    float32x4_t a = XCORR_MADD(vdupq_n_f32(-0.5f), vld1q_f32(scale), vdupq_n_f32(x), 0);
+    float32x4_t b = XCORR_MADD(vdupq_n_f32(-0.5f), vld1q_f32(scale + 4), vdupq_n_f32(x), 0);
+#if !defined(__clang__)
+    if (numbits > max_val)
+    {
+        /* x is a constant here: gcc evaluates the C at compile time, and there it rounds the product */
+        a = vmulq_n_f32(vld1q_f32(scale), x);
+        b = vmulq_n_f32(vld1q_f32(scale + 4), x);
+        __asm__("" : "+w" (a), "+w" (b));
+        a = vsubq_f32(a, vdupq_n_f32(0.5f));
+        b = vsubq_f32(b, vdupq_n_f32(0.5f));
+    }
+#endif
+    vst1q_f32(emb, osce_sin_ps(a, 1));
+    vst1q_f32(emb + 4, osce_sin_ps(b, 1));
+#else
+    numbits = logscale ? log(numbits) : numbits;
+    x = CLIP(numbits, min_val, max_val) - (max_val + min_val) / 2;
+
+#ifdef LACE_AVX2_H
+    {
+        static const float scale[8] = {LACE_NUMBITS_SCALE_0, LACE_NUMBITS_SCALE_1, LACE_NUMBITS_SCALE_2, LACE_NUMBITS_SCALE_3,
+            LACE_NUMBITS_SCALE_4, LACE_NUMBITS_SCALE_5, LACE_NUMBITS_SCALE_6, LACE_NUMBITS_SCALE_7};
+        lace_sin8_avx2(emb, x, scale);
+    }
+#else
+    emb[0] = sin(x * LACE_NUMBITS_SCALE_0 - 0.5f);
+    emb[1] = sin(x * LACE_NUMBITS_SCALE_1 - 0.5f);
+    emb[2] = sin(x * LACE_NUMBITS_SCALE_2 - 0.5f);
+    emb[3] = sin(x * LACE_NUMBITS_SCALE_3 - 0.5f);
+    emb[4] = sin(x * LACE_NUMBITS_SCALE_4 - 0.5f);
+    emb[5] = sin(x * LACE_NUMBITS_SCALE_5 - 0.5f);
+    emb[6] = sin(x * LACE_NUMBITS_SCALE_6 - 0.5f);
+    emb[7] = sin(x * LACE_NUMBITS_SCALE_7 - 0.5f);
+#endif
+#endif
+}
+
+
+static int init_lace(LACE *hLACE, const WeightArray *weights)
+{
+    int ret = 0;
+    OPUS_CLEAR(hLACE, 1);
+    celt_assert(weights != NULL);
+
+    ret = init_lacelayers(&hLACE->layers, weights);
+
+    compute_overlap_window(hLACE->window, LACE_OVERLAP_SIZE);
+
+    return ret;
+}
+
+static void reset_lace_state(LACEState *state)
+{
+    OPUS_CLEAR(state, 1);
+
+    init_adacomb_state(&state->cf1_state);
+    init_adacomb_state(&state->cf2_state);
+    init_adaconv_state(&state->af1_state);
+}
+
+static void lace_feature_net(
+    LACE *hLACE,
+    LACEState *state,
+    float *output,
+    const float *features,
+    const float *numbits,
+    const int *periods,
+    int arch
+)
+{
+    /* each layer writes where the next one reads. conv2 sees the previous frame's 4 subframes, then this frame's. */
+    float input_buffer[LACE_NUM_FEATURES + LACE_PITCH_EMBEDDING_DIM + 2*LACE_NUMBITS_EMBEDDING_DIM];
+    float conv2_buffer[8 * LACE_HIDDEN_FEATURE_DIM];
+    float output_buffer[4 * LACE_COND_DIM], tconv_buffer[4 * LACE_COND_DIM];
+    float numbits_embedded[2 * LACE_NUMBITS_EMBEDDING_DIM];
+    int i_subframe;
+
+    compute_lace_numbits_embedding(numbits_embedded, numbits[0], LACE_NUMBITS_EMBEDDING_DIM,
+        log(LACE_NUMBITS_RANGE_LOW), log(LACE_NUMBITS_RANGE_HIGH), 1);
+    compute_lace_numbits_embedding(numbits_embedded + LACE_NUMBITS_EMBEDDING_DIM, numbits[1], LACE_NUMBITS_EMBEDDING_DIM,
+        log(LACE_NUMBITS_RANGE_LOW), log(LACE_NUMBITS_RANGE_HIGH), 1);
+
+    /* scaling and dimensionality reduction */
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the four subframes in one pass over the weights */
+    (void) input_buffer;
+    osce_fnet_conv1(&hLACE->layers.lace_fnet_conv1, &hLACE->layers.lace_pitch_embedding, conv2_buffer + 4 * LACE_HIDDEN_FEATURE_DIM,
+        features, periods, numbits_embedded, 2 * LACE_NUMBITS_EMBEDDING_DIM, arch);
+#elif defined(OSCE_FNET_AVX2_H) /* the four subframes in one pass over the weights */
+    (void) input_buffer;
+    osce_fnet_conv1(&hLACE->layers.lace_fnet_conv1, &hLACE->layers.lace_pitch_embedding, conv2_buffer + 4 * LACE_HIDDEN_FEATURE_DIM,
+        features, periods, numbits_embedded, 2 * LACE_NUMBITS_EMBEDDING_DIM, arch);
+#else
+    for (i_subframe = 0; i_subframe < 4; i_subframe ++)
+    {
+        OPUS_COPY(input_buffer, features + i_subframe * LACE_NUM_FEATURES, LACE_NUM_FEATURES);
+        OPUS_COPY(input_buffer + LACE_NUM_FEATURES, hLACE->layers.lace_pitch_embedding.float_weights + periods[i_subframe] * LACE_PITCH_EMBEDDING_DIM, LACE_PITCH_EMBEDDING_DIM);
+        OPUS_COPY(input_buffer + LACE_NUM_FEATURES + LACE_PITCH_EMBEDDING_DIM, numbits_embedded, 2 * LACE_NUMBITS_EMBEDDING_DIM);
+
+        compute_generic_dense(
+            &hLACE->layers.lace_fnet_conv1,
+            conv2_buffer + (4 + i_subframe) * LACE_HIDDEN_FEATURE_DIM,
+            input_buffer,
+            ACTIVATION_TANH,
+            arch);
+    }
+#endif
+
+    /* subframe accumulation */
+    celt_assert(LACE_FNET_CONV2_STATE_SIZE == 4 * LACE_HIDDEN_FEATURE_DIM);
+    OPUS_COPY(conv2_buffer, state->feature_net_conv2_state, 4 * LACE_HIDDEN_FEATURE_DIM);
+    OPUS_COPY(state->feature_net_conv2_state, conv2_buffer + 4 * LACE_HIDDEN_FEATURE_DIM, 4 * LACE_HIDDEN_FEATURE_DIM);
+    compute_generic_dense(
+        &hLACE->layers.lace_fnet_conv2,
+        output_buffer,
+        conv2_buffer,
+        ACTIVATION_TANH,
+        arch
+    );
+
+    /* tconv upsampling */
+    compute_generic_dense(
+        &hLACE->layers.lace_fnet_tconv,
+        tconv_buffer,
+        output_buffer,
+        ACTIVATION_TANH,
+        arch
+    );
+
+    /* GRU */
+#if defined(OPUS_ARM_NEON_EXACT)
+    (void) i_subframe;
+    osce_fnet_gru(&hLACE->layers.lace_fnet_gru_input, &hLACE->layers.lace_fnet_gru_recurrent, state->feature_net_gru_state, output, tconv_buffer, arch);
+#elif defined(OSCE_FNET_AVX2_H)
+    (void) i_subframe;
+    osce_fnet_gru(&hLACE->layers.lace_fnet_gru_input, &hLACE->layers.lace_fnet_gru_recurrent, state->feature_net_gru_state, output, tconv_buffer, arch);
+#else
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        compute_generic_gru(
+            &hLACE->layers.lace_fnet_gru_input,
+            &hLACE->layers.lace_fnet_gru_recurrent,
+            state->feature_net_gru_state,
+            tconv_buffer + i_subframe * LACE_COND_DIM,
+            arch
+        );
+        OPUS_COPY(output + i_subframe * LACE_COND_DIM, state->feature_net_gru_state, LACE_COND_DIM);
+    }
+#endif
+}
+
+
+static void lace_process_20ms_frame(
+    LACE* hLACE,
+    LACEState *state,
+    float *x_out,
+    const osce_in *x_in,
+    const float *features,
+    const float *numbits,
+    const int *periods,
+    int arch
+)
+{
+    float feature_buffer[4 * LACE_COND_DIM];
+    float output_buffer[4 * LACE_FRAME_SIZE];
+    int i_subframe, i_sample;
+
+#ifdef DEBUG_LACE
+    static FILE *f_features=NULL, *f_encfeatures=NULL, *f_xin=NULL, *f_xpreemph=NULL, *f_postcf1=NULL;
+    static FILE *f_postcf2=NULL, *f_postaf1=NULL, *f_xdeemph, *f_numbits, *f_periods;
+
+
+    FINIT(f_features, "debug/c_features.f32", "wb");
+    FINIT(f_encfeatures, "debug/c_encoded_features.f32", "wb");
+    FINIT(f_xin, "debug/c_x_in.f32", "wb");
+    FINIT(f_xpreemph, "debug/c_xpreemph.f32", "wb");
+    FINIT(f_xdeemph, "debug/c_xdeemph.f32", "wb");
+    FINIT(f_postcf1, "debug/c_post_cf1.f32", "wb");
+    FINIT(f_postcf2, "debug/c_post_cf2.f32", "wb");
+    FINIT(f_postaf1, "debug/c_post_af1.f32", "wb");
+    FINIT(f_numbits, "debug/c_numbits.f32", "wb");
+    FINIT(f_periods, "debug/c_periods.s32", "wb");
+
+    fwrite(x_in, sizeof(*x_in), 4 * LACE_FRAME_SIZE, f_xin);
+    fwrite(numbits, sizeof(*numbits), 2, f_numbits);
+    fwrite(periods, sizeof(*periods), 4, f_periods);
+#endif
+
+    /* pre-emphasis */
+#if defined(OSCE_FILTERS_NEON)
+    celt_assert(4 * LACE_FRAME_SIZE == 320 && LACE_PREEMPH == OSCE_EMPH);   /* in lace_filters_neon() */
+#elif defined(OPUS_ARM_NEON_EXACT)
+    celt_assert(4 * LACE_FRAME_SIZE == 320 && LACE_PREEMPH == OSCE_EMPH);
+    osce_preemph_neon(output_buffer, x_in, &state->preemph_mem);
+#elif defined(LACE_AVX2_H)
+    (void) i_sample;
+    osce_preemph_avx2(output_buffer, x_in, &state->preemph_mem, LACE_PREEMPH);
+#else
+    for (i_sample = 0; i_sample < 4 * LACE_FRAME_SIZE; i_sample ++)
+    {
+        output_buffer[i_sample] = x_in[i_sample] - LACE_PREEMPH * state->preemph_mem;
+        state->preemph_mem = x_in[i_sample];
+    }
+#endif
+
+    /* run feature encoder */
+    lace_feature_net(hLACE, state, feature_buffer, features, numbits, periods, arch);
+#ifdef DEBUG_LACE
+    fwrite(features, sizeof(*features), 4 * LACE_NUM_FEATURES, f_features);
+    fwrite(feature_buffer, sizeof(*feature_buffer), 4 * LACE_COND_DIM, f_encfeatures);
+    fwrite(output_buffer, sizeof(float), 4 * LACE_FRAME_SIZE, f_xpreemph);
+#endif
+
+#ifdef LACE_NEON_H
+    (void) i_subframe;
+    lace_filters_neon(hLACE, state, output_buffer, x_in, feature_buffer, periods, arch);
+#elif defined(LACE_AVX2_H)
+    (void) i_subframe;
+    lace_filters_avx2(hLACE, state, output_buffer, feature_buffer, periods, arch);
+#else
+    /* 1st comb filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        adacomb_process_frame(
+            &state->cf1_state,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            feature_buffer + i_subframe * LACE_COND_DIM,
+            &hLACE->layers.lace_cf1_kernel,
+            &hLACE->layers.lace_cf1_gain,
+            &hLACE->layers.lace_cf1_global_gain,
+            periods[i_subframe],
+            LACE_COND_DIM,
+            LACE_FRAME_SIZE,
+            LACE_OVERLAP_SIZE,
+            LACE_CF1_KERNEL_SIZE,
+            LACE_CF1_LEFT_PADDING,
+            LACE_CF1_FILTER_GAIN_A,
+            LACE_CF1_FILTER_GAIN_B,
+            LACE_CF1_LOG_GAIN_LIMIT,
+            hLACE->window,
+            arch);
+    }
+
+#ifdef DEBUG_LACE
+    fwrite(output_buffer, sizeof(float), 4 * LACE_FRAME_SIZE, f_postcf1);
+#endif
+
+    /* 2nd comb filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        adacomb_process_frame(
+            &state->cf2_state,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            feature_buffer + i_subframe * LACE_COND_DIM,
+            &hLACE->layers.lace_cf2_kernel,
+            &hLACE->layers.lace_cf2_gain,
+            &hLACE->layers.lace_cf2_global_gain,
+            periods[i_subframe],
+            LACE_COND_DIM,
+            LACE_FRAME_SIZE,
+            LACE_OVERLAP_SIZE,
+            LACE_CF2_KERNEL_SIZE,
+            LACE_CF2_LEFT_PADDING,
+            LACE_CF2_FILTER_GAIN_A,
+            LACE_CF2_FILTER_GAIN_B,
+            LACE_CF2_LOG_GAIN_LIMIT,
+            hLACE->window,
+            arch);
+    }
+#ifdef DEBUG_LACE
+    fwrite(output_buffer, sizeof(float), 4 * LACE_FRAME_SIZE, f_postcf2);
+#endif
+
+    /* final adaptive filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        adaconv_process_frame(
+            &state->af1_state,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            output_buffer + i_subframe * LACE_FRAME_SIZE,
+            feature_buffer + i_subframe * LACE_COND_DIM,
+            &hLACE->layers.lace_af1_kernel,
+            &hLACE->layers.lace_af1_gain,
+            LACE_COND_DIM,
+            LACE_FRAME_SIZE,
+            LACE_OVERLAP_SIZE,
+            LACE_AF1_IN_CHANNELS,
+            LACE_AF1_OUT_CHANNELS,
+            LACE_AF1_KERNEL_SIZE,
+            LACE_AF1_LEFT_PADDING,
+            LACE_AF1_FILTER_GAIN_A,
+            LACE_AF1_FILTER_GAIN_B,
+            LACE_AF1_SHAPE_GAIN,
+            hLACE->window,
+            arch);
+    }
+#ifdef DEBUG_LACE
+    fwrite(output_buffer, sizeof(float), 4 * LACE_FRAME_SIZE, f_postaf1);
+#endif
+#endif
+
+    /* de-emphasis */
+#if defined(OPUS_ARM_NEON_EXACT)
+    (void) i_sample;
+    osce_deemph_neon(x_out, output_buffer, &state->deemph_mem);
+#elif defined(LACE_AVX2_H)
+    celt_assert(LACE_PREEMPH == 0.85f);
+    osce_deemph_avx2(x_out, output_buffer, &state->deemph_mem);
+#else
+    for (i_sample = 0; i_sample < 4 * LACE_FRAME_SIZE; i_sample ++)
+    {
+        x_out[i_sample] = output_buffer[i_sample] + LACE_PREEMPH * state->deemph_mem;
+        state->deemph_mem = x_out[i_sample];
+    }
+#endif
+#ifdef DEBUG_LACE
+    fwrite(x_out, sizeof(float), 4 * LACE_FRAME_SIZE, f_xdeemph);
+#endif
+}
+
+#endif /* #ifndef DISABLE_LACE */
+#else
 /* LACE */
 
 #ifndef DISABLE_LACE
@@ -380,6 +746,7 @@ static void lace_process_20ms_frame(
 }
 
 #endif /* #ifndef DISABLE_LACE */
+#endif
 
 
 /* NoLACE */
@@ -441,8 +808,15 @@ static void nolace_feature_net(
     int arch
 )
 {
+#ifdef OPUS_FAST
+    /* as in lace_feature_net */
+    float input_buffer[NOLACE_NUM_FEATURES + NOLACE_PITCH_EMBEDDING_DIM + 2*NOLACE_NUMBITS_EMBEDDING_DIM];
+    float conv2_buffer[8 * NOLACE_HIDDEN_FEATURE_DIM];
+    float output_buffer[4 * NOLACE_COND_DIM], tconv_buffer[4 * NOLACE_COND_DIM];
+#else
     float input_buffer[4 * IMAX(NOLACE_COND_DIM, NOLACE_HIDDEN_FEATURE_DIM)];
     float output_buffer[4 * IMAX(NOLACE_COND_DIM, NOLACE_HIDDEN_FEATURE_DIM)];
+#endif
     float numbits_embedded[2 * NOLACE_NUMBITS_EMBEDDING_DIM];
     int i_subframe;
 
@@ -451,6 +825,43 @@ static void nolace_feature_net(
     compute_nolace_numbits_embedding(numbits_embedded + NOLACE_NUMBITS_EMBEDDING_DIM, numbits[1], NOLACE_NUMBITS_EMBEDDING_DIM,
         log(NOLACE_NUMBITS_RANGE_LOW), log(NOLACE_NUMBITS_RANGE_HIGH), 1);
 
+#ifdef OPUS_FAST
+    /* scaling and dimensionality reduction */
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the four subframes in one pass over the weights */
+    (void) input_buffer;
+    osce_fnet_conv1(&hNoLACE->layers.nolace_fnet_conv1, &hNoLACE->layers.nolace_pitch_embedding, conv2_buffer + 4 * NOLACE_HIDDEN_FEATURE_DIM,
+        features, periods, numbits_embedded, 2 * NOLACE_NUMBITS_EMBEDDING_DIM, arch);
+#elif defined(OSCE_FNET_AVX2_H) /* the four subframes in one pass over the weights */
+    osce_fnet_conv1(&hNoLACE->layers.nolace_fnet_conv1, &hNoLACE->layers.nolace_pitch_embedding, conv2_buffer + 4 * NOLACE_HIDDEN_FEATURE_DIM,
+        features, periods, numbits_embedded, 2 * NOLACE_NUMBITS_EMBEDDING_DIM, arch);
+#else
+    for (i_subframe = 0; i_subframe < 4; i_subframe ++)
+    {
+        OPUS_COPY(input_buffer, features + i_subframe * NOLACE_NUM_FEATURES, NOLACE_NUM_FEATURES);
+        OPUS_COPY(input_buffer + NOLACE_NUM_FEATURES, hNoLACE->layers.nolace_pitch_embedding.float_weights + periods[i_subframe] * NOLACE_PITCH_EMBEDDING_DIM, NOLACE_PITCH_EMBEDDING_DIM);
+        OPUS_COPY(input_buffer + NOLACE_NUM_FEATURES + NOLACE_PITCH_EMBEDDING_DIM, numbits_embedded, 2 * NOLACE_NUMBITS_EMBEDDING_DIM);
+
+        compute_generic_conv1d(
+            &hNoLACE->layers.nolace_fnet_conv1,
+            conv2_buffer + (4 + i_subframe) * NOLACE_HIDDEN_FEATURE_DIM,
+            NULL,
+            input_buffer,
+            NOLACE_NUM_FEATURES + NOLACE_PITCH_EMBEDDING_DIM + 2 * NOLACE_NUMBITS_EMBEDDING_DIM,
+            ACTIVATION_TANH,
+            arch);
+    }
+#endif
+
+    /* subframe accumulation */
+    celt_assert(NOLACE_FNET_CONV2_STATE_SIZE == 4 * NOLACE_HIDDEN_FEATURE_DIM);
+    OPUS_COPY(conv2_buffer, state->feature_net_conv2_state, 4 * NOLACE_HIDDEN_FEATURE_DIM);
+    OPUS_COPY(state->feature_net_conv2_state, conv2_buffer + 4 * NOLACE_HIDDEN_FEATURE_DIM, 4 * NOLACE_HIDDEN_FEATURE_DIM);
+    compute_generic_dense(
+        &hNoLACE->layers.nolace_fnet_conv2,
+        output_buffer,
+        conv2_buffer,
+#else
     /* scaling and dimensionality reduction */
     for (i_subframe = 0; i_subframe < 4; i_subframe ++)
     {
@@ -476,21 +887,80 @@ static void nolace_feature_net(
         state->feature_net_conv2_state,
         input_buffer,
         4 * NOLACE_HIDDEN_FEATURE_DIM,
+#endif
         ACTIVATION_TANH,
         arch
     );
 
     /* tconv upsampling */
+#ifdef OPUS_FAST
+    compute_generic_dense(
+        &hNoLACE->layers.nolace_fnet_tconv,
+        tconv_buffer,
+        output_buffer,
+#else
     OPUS_COPY(input_buffer, output_buffer, 4 * NOLACE_COND_DIM);
     compute_generic_dense(
         &hNoLACE->layers.nolace_fnet_tconv,
         output_buffer,
         input_buffer,
+#endif
         ACTIVATION_TANH,
         arch
     );
 
     /* GRU */
+#ifdef OPUS_FAST
+#if defined(OPUS_ARM_NEON_EXACT) || defined(OSCE_FNET_AVX2_H)
+    (void) i_subframe;
+    osce_fnet_gru(&hNoLACE->layers.nolace_fnet_gru_input, &hNoLACE->layers.nolace_fnet_gru_recurrent, state->feature_net_gru_state, output, tconv_buffer, arch);
+#else
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        compute_generic_gru(
+            &hNoLACE->layers.nolace_fnet_gru_input,
+            &hNoLACE->layers.nolace_fnet_gru_recurrent,
+            state->feature_net_gru_state,
+            tconv_buffer + i_subframe * NOLACE_COND_DIM,
+            arch
+        );
+        OPUS_COPY(output + i_subframe * NOLACE_COND_DIM, state->feature_net_gru_state, NOLACE_COND_DIM);
+    }
+#endif
+}
+
+
+#ifdef OSCE_FILTERS_NEON
+#include "arm/nolace_neon.h"
+#else
+/* the layer after a filter stage, on the features of the four subframes. It does not read the signal, so it runs after the stage. */
+static void nolace_post_layer(const LinearLayer *layer, float *mem, float *features, int arch)
+{
+#if defined(OPUS_ARM_NEON_EXACT)
+    float input[5 * NOLACE_COND_DIM];
+    opus_int8 quantized[8 * NOLACE_COND_DIM];
+    OPUS_COPY(input + NOLACE_COND_DIM, features, 4 * NOLACE_COND_DIM);
+    osce_fnet_steps(quantized, input, mem, NOLACE_COND_DIM);
+    osce_fnet_conv4(layer, features, quantized, input, NOLACE_COND_DIM, arch);
+#else
+    float output[4 * NOLACE_COND_DIM];
+    int i_subframe;
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        compute_generic_conv1d(
+            layer,
+            output + i_subframe * NOLACE_COND_DIM,
+            mem,
+            features + i_subframe * NOLACE_COND_DIM,
+            NOLACE_COND_DIM,
+            ACTIVATION_TANH,
+            arch);
+    }
+    OPUS_COPY(features, output, 4 * NOLACE_COND_DIM);
+#endif
+}
+#endif
+#else
     OPUS_COPY(input_buffer, output_buffer, 4 * NOLACE_COND_DIM);
     for (i_subframe = 0; i_subframe < 4; i_subframe++)
     {
@@ -504,21 +974,33 @@ static void nolace_feature_net(
         OPUS_COPY(output + i_subframe * NOLACE_COND_DIM, state->feature_net_gru_state, NOLACE_COND_DIM);
     }
 }
-
+#endif
 
 static void nolace_process_20ms_frame(
     NoLACE* hNoLACE,
     NoLACEState *state,
     float *x_out,
+#ifdef OPUS_FAST
+    const osce_in *x_in,
+#else
     const float *x_in,
+#endif
     const float *features,
     const float *numbits,
     const int *periods,
     int arch
 )
 {
+#ifdef OPUS_FAST
+#ifdef NOLACE_NEON_H
+    float feature_work[10 * NOLACE_COND_DIM], *const feature_buffer = feature_work + NOLACE_COND_DIM;   /* for nolace_filters_neon() */
+#else
+    float feature_buffer[4 * NOLACE_COND_DIM];
+#endif
+#else
     float feature_buffer[4 * NOLACE_COND_DIM];
     float feature_transform_buffer[4 * NOLACE_COND_DIM];
+#endif
     float x_buffer1[8 * NOLACE_FRAME_SIZE];
     float x_buffer2[8 * NOLACE_FRAME_SIZE];
     int i_subframe, i_sample;
@@ -547,11 +1029,26 @@ static void nolace_process_20ms_frame(
 #endif
 
     /* pre-emphasis */
+#ifdef OPUS_FAST
+#if defined(OSCE_FILTERS_NEON)
+    celt_assert(4 * NOLACE_FRAME_SIZE == 320 && NOLACE_PREEMPH == OSCE_EMPH);   /* in nolace_filters_neon() */
+#elif defined(OPUS_ARM_NEON_EXACT)
+    celt_assert(4 * NOLACE_FRAME_SIZE == 320 && NOLACE_PREEMPH == OSCE_EMPH);
+    osce_preemph_neon(x_buffer1, x_in, &state->preemph_mem);
+#else
     for (i_sample = 0; i_sample < 4 * NOLACE_FRAME_SIZE; i_sample ++)
     {
         x_buffer1[i_sample] = x_in[i_sample] - NOLACE_PREEMPH * state->preemph_mem;
         state->preemph_mem = x_in[i_sample];
     }
+#endif
+#else
+    for (i_sample = 0; i_sample < 4 * NOLACE_FRAME_SIZE; i_sample ++)
+    {
+        x_buffer1[i_sample] = x_in[i_sample] - NOLACE_PREEMPH * state->preemph_mem;
+        state->preemph_mem = x_in[i_sample];
+    }
+#endif
 
     /* run feature encoder */
     nolace_feature_net(hNoLACE, state, feature_buffer, features, numbits, periods, arch);
@@ -561,6 +1058,243 @@ static void nolace_process_20ms_frame(
     fwrite(output_buffer, sizeof(float), 4 * NOLACE_FRAME_SIZE, f_xpreemph);
 #endif
 
+#ifdef OPUS_FAST
+#ifdef NOLACE_NEON_H
+    (void) x_buffer2;
+    (void) i_subframe;
+    (void) layers;
+    nolace_filters_neon(hNoLACE, state, x_buffer1, x_in, feature_work, periods, arch);
+#else
+    /* 1st comb filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        /* modifies signal in place */
+        adacomb_process_frame(
+            &state->cf1_state,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_cf1_kernel,
+            &hNoLACE->layers.nolace_cf1_gain,
+            &hNoLACE->layers.nolace_cf1_global_gain,
+            periods[i_subframe],
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_CF1_KERNEL_SIZE,
+            NOLACE_CF1_LEFT_PADDING,
+            NOLACE_CF1_FILTER_GAIN_A,
+            NOLACE_CF1_FILTER_GAIN_B,
+            NOLACE_CF1_LOG_GAIN_LIMIT,
+            hNoLACE->window,
+            arch);
+    }
+
+    /* update feature buffer */
+    nolace_post_layer(&layers->nolace_post_cf1, state->post_cf1_state, feature_buffer, arch);
+
+#ifdef DEBUG_NOLACE
+    fwrite(x_buffer1, sizeof(float), 4 * NOLACE_FRAME_SIZE, f_postcf1);
+#endif
+
+    /* 2nd comb filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        /* modifies signal in place */
+        adacomb_process_frame(
+            &state->cf2_state,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_cf2_kernel,
+            &hNoLACE->layers.nolace_cf2_gain,
+            &hNoLACE->layers.nolace_cf2_global_gain,
+            periods[i_subframe],
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_CF2_KERNEL_SIZE,
+            NOLACE_CF2_LEFT_PADDING,
+            NOLACE_CF2_FILTER_GAIN_A,
+            NOLACE_CF2_FILTER_GAIN_B,
+            NOLACE_CF2_LOG_GAIN_LIMIT,
+            hNoLACE->window,
+            arch);
+    }
+
+    /* update feature buffer */
+    nolace_post_layer(&layers->nolace_post_cf2, state->post_cf2_state, feature_buffer, arch);
+
+#ifdef DEBUG_NOLACE
+    fwrite(x_buffer1, sizeof(float), 4 * NOLACE_FRAME_SIZE, f_postcf2);
+#endif
+
+    /* final adaptive filtering stage */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        adaconv_process_frame(
+            &state->af1_state,
+            x_buffer2 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF1_OUT_CHANNELS,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_af1_kernel,
+            &hNoLACE->layers.nolace_af1_gain,
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_AF1_IN_CHANNELS,
+            NOLACE_AF1_OUT_CHANNELS,
+            NOLACE_AF1_KERNEL_SIZE,
+            NOLACE_AF1_LEFT_PADDING,
+            NOLACE_AF1_FILTER_GAIN_A,
+            NOLACE_AF1_FILTER_GAIN_B,
+            NOLACE_AF1_SHAPE_GAIN,
+            hNoLACE->window,
+            arch);
+    }
+
+    /* update feature buffer */
+    nolace_post_layer(&layers->nolace_post_af1, state->post_af1_state, feature_buffer, arch);
+
+#ifdef DEBUG_NOLACE
+    fwrite(x_buffer2, sizeof(float), 4 * NOLACE_FRAME_SIZE * NOLACE_AF1_OUT_CHANNELS, f_postaf1);
+#endif
+
+    /* first shape-mix round */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        celt_assert(NOLACE_AF1_OUT_CHANNELS == 2);
+        /* modifies second channel in place */
+        adashape_process_frame(
+            &state->tdshape1_state,
+            x_buffer2 + i_subframe * NOLACE_AF1_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            x_buffer2 + i_subframe * NOLACE_AF1_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &layers->nolace_tdshape1_alpha1_f,
+            &layers->nolace_tdshape1_alpha1_t,
+            &layers->nolace_tdshape1_alpha2,
+            NOLACE_TDSHAPE1_FEATURE_DIM,
+            NOLACE_TDSHAPE1_FRAME_SIZE,
+            NOLACE_TDSHAPE1_AVG_POOL_K,
+            1,
+            arch
+        );
+
+        adaconv_process_frame(
+            &state->af2_state,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF2_OUT_CHANNELS,
+            x_buffer2 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF2_IN_CHANNELS,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_af2_kernel,
+            &hNoLACE->layers.nolace_af2_gain,
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_AF2_IN_CHANNELS,
+            NOLACE_AF2_OUT_CHANNELS,
+            NOLACE_AF2_KERNEL_SIZE,
+            NOLACE_AF2_LEFT_PADDING,
+            NOLACE_AF2_FILTER_GAIN_A,
+            NOLACE_AF2_FILTER_GAIN_B,
+            NOLACE_AF2_SHAPE_GAIN,
+            hNoLACE->window,
+            arch);
+    }
+
+    /* update feature buffer */
+    nolace_post_layer(&layers->nolace_post_af2, state->post_af2_state, feature_buffer, arch);
+
+#ifdef DEBUG_NOLACE
+    fwrite(x_buffer1, sizeof(float), 4 * NOLACE_FRAME_SIZE * NOLACE_AF2_OUT_CHANNELS, f_postaf2);
+#endif
+
+    /* second shape-mix round */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        celt_assert(NOLACE_AF2_OUT_CHANNELS == 2);
+        /* modifies second channel in place */
+        adashape_process_frame(
+            &state->tdshape2_state,
+            x_buffer1 + i_subframe * NOLACE_AF2_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            x_buffer1 + i_subframe * NOLACE_AF2_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &layers->nolace_tdshape2_alpha1_f,
+            &layers->nolace_tdshape2_alpha1_t,
+            &layers->nolace_tdshape2_alpha2,
+            NOLACE_TDSHAPE2_FEATURE_DIM,
+            NOLACE_TDSHAPE2_FRAME_SIZE,
+            NOLACE_TDSHAPE2_AVG_POOL_K,
+            1,
+            arch
+        );
+
+        adaconv_process_frame(
+            &state->af3_state,
+            x_buffer2 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF3_OUT_CHANNELS,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF3_IN_CHANNELS,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_af3_kernel,
+            &hNoLACE->layers.nolace_af3_gain,
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_AF3_IN_CHANNELS,
+            NOLACE_AF3_OUT_CHANNELS,
+            NOLACE_AF3_KERNEL_SIZE,
+            NOLACE_AF3_LEFT_PADDING,
+            NOLACE_AF3_FILTER_GAIN_A,
+            NOLACE_AF3_FILTER_GAIN_B,
+            NOLACE_AF3_SHAPE_GAIN,
+            hNoLACE->window,
+            arch);
+    }
+
+    /* update feature buffer */
+    nolace_post_layer(&layers->nolace_post_af3, state->post_af3_state, feature_buffer, arch);
+
+    /* third shape-mix round */
+    for (i_subframe = 0; i_subframe < 4; i_subframe++)
+    {
+        celt_assert(NOLACE_AF3_OUT_CHANNELS == 2);
+        /* modifies second channel in place */
+        adashape_process_frame(
+            &state->tdshape3_state,
+            x_buffer2 + i_subframe * NOLACE_AF3_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            x_buffer2 + i_subframe * NOLACE_AF3_OUT_CHANNELS * NOLACE_FRAME_SIZE + NOLACE_FRAME_SIZE,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &layers->nolace_tdshape3_alpha1_f,
+            &layers->nolace_tdshape3_alpha1_t,
+            &layers->nolace_tdshape3_alpha2,
+            NOLACE_TDSHAPE3_FEATURE_DIM,
+            NOLACE_TDSHAPE3_FRAME_SIZE,
+            NOLACE_TDSHAPE3_AVG_POOL_K,
+            1,
+            arch
+        );
+
+        adaconv_process_frame(
+            &state->af4_state,
+            x_buffer1 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF4_OUT_CHANNELS,
+            x_buffer2 + i_subframe * NOLACE_FRAME_SIZE * NOLACE_AF4_IN_CHANNELS,
+            feature_buffer + i_subframe * NOLACE_COND_DIM,
+            &hNoLACE->layers.nolace_af4_kernel,
+            &hNoLACE->layers.nolace_af4_gain,
+            NOLACE_COND_DIM,
+            NOLACE_FRAME_SIZE,
+            NOLACE_OVERLAP_SIZE,
+            NOLACE_AF4_IN_CHANNELS,
+            NOLACE_AF4_OUT_CHANNELS,
+            NOLACE_AF4_KERNEL_SIZE,
+            NOLACE_AF4_LEFT_PADDING,
+            NOLACE_AF4_FILTER_GAIN_A,
+            NOLACE_AF4_FILTER_GAIN_B,
+            NOLACE_AF4_SHAPE_GAIN,
+            hNoLACE->window,
+            arch);
+
+    }
+#endif
+#else
     /* 1st comb filtering stage */
     for (i_subframe = 0; i_subframe < 4; i_subframe++)
     {
@@ -834,14 +1568,19 @@ static void nolace_process_20ms_frame(
             arch);
 
     }
-
+#endif
 
     /* de-emphasis */
+#if defined(OPUS_ARM_NEON_EXACT)
+    (void) i_sample;
+    osce_deemph_neon(x_out, x_buffer1, &state->deemph_mem);
+#else
     for (i_sample = 0; i_sample < 4 * NOLACE_FRAME_SIZE; i_sample ++)
     {
         x_out[i_sample] = x_buffer1[i_sample] + NOLACE_PREEMPH * state->deemph_mem;
         state->deemph_mem = x_out[i_sample];
     }
+#endif
 #ifdef DEBUG_NOLACE
     fwrite(x_out, sizeof(float), 4 * NOLACE_FRAME_SIZE, f_xdeemph);
 #endif
@@ -1554,6 +2293,13 @@ void osce_enhance_frame(
 {
     float in_buffer[320];
     float out_buffer[320];
+#ifdef OPUS_FAST
+#ifdef OSCE_FILTERS_NEON
+    const osce_in *input = xq;
+#else
+    const osce_in *input = in_buffer;
+#endif
+#endif
     float features[4 * OSCE_FEATURE_DIM];
     float numbits[2];
     int periods[4];
@@ -1567,18 +2313,49 @@ void osce_enhance_frame(
         return;
     }
 
-    osce_calculate_features(psDec, psDecCtrl, features, numbits, periods, xq, num_bits);
-
-    /* scale input */
-    for (i = 0; i < 320; i++)
+#ifdef OPUS_FAST
+#ifndef ENABLE_OSCE_TRAINING_DATA
+    /* with the method off nothing reads the features, and switching
+       it on goes through osce_reset(), which clears their state. What is left
+       of the round trip below is the symmetric clamp. */
+    if (psDec->osce.method == OSCE_METHOD_NONE)
     {
-        in_buffer[i] = ((float) xq[i]) * (1.f/32768.f);
+        for (i = 0; i < 320; i++)
+        {
+            if (xq[i] < -32767) xq[i] = -32767;
+        }
+        if (psDec->osce.features.reset > 0) psDec->osce.features.reset--;
+        return;
     }
+#endif
+
+    osce_calculate_features(psDec, psDecCtrl, features, numbits, periods, xq, num_bits);
 
     if (model->loaded)
         method = psDec->osce.method;
     else
         method = OSCE_METHOD_NONE;
+
+    /* scale input */
+#ifdef OSCE_FILTERS_NEON
+    if (method == OSCE_METHOD_NONE || psDec->osce.features.reset)
+#endif
+#else
+    osce_calculate_features(psDec, psDecCtrl, features, numbits, periods, xq, num_bits);
+
+    /* scale input */
+#endif
+    for (i = 0; i < 320; i++)
+    {
+        in_buffer[i] = ((float) xq[i]) * (1.f/32768.f);
+    }
+#ifndef OPUS_FAST
+    if (model->loaded)
+        method = psDec->osce.method;
+    else
+        method = OSCE_METHOD_NONE;
+#endif
+
     switch(method)
     {
         case OSCE_METHOD_NONE:
@@ -1586,12 +2363,20 @@ void osce_enhance_frame(
             break;
 #ifndef DISABLE_LACE
         case OSCE_METHOD_LACE:
+#ifdef OPUS_FAST
+            lace_process_20ms_frame(&model->lace, &psDec->osce.state.lace, out_buffer, input, features, numbits, periods, arch);
+#else
             lace_process_20ms_frame(&model->lace, &psDec->osce.state.lace, out_buffer, in_buffer, features, numbits, periods, arch);
+#endif
             break;
 #endif
 #ifndef DISABLE_NOLACE
         case OSCE_METHOD_NOLACE:
+#ifdef OPUS_FAST
+            nolace_process_20ms_frame(&model->nolace, &psDec->osce.state.nolace, out_buffer, input, features, numbits, periods, arch);
+#else
             nolace_process_20ms_frame(&model->nolace, &psDec->osce.state.nolace, out_buffer, in_buffer, features, numbits, periods, arch);
+#endif
             break;
 #endif
         default:
@@ -1669,6 +2454,29 @@ void osce_enhance_frame(
         psDec->osce.features.reset = 0;
     }
 
+#ifdef OPUS_FAST
+    /* scale output */
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* the same rounding (to nearest, ties to even) */
+    for (i = 0; i < 320; i += 8)
+    {
+        const float32x4_t f = vdupq_n_f32(32768.f), hi = vdupq_n_f32(32767.f), lo = vdupq_n_f32(-32767.f);
+        const float32x4_t a = vmaxq_f32(vminq_f32(vmulq_f32(f, vld1q_f32(out_buffer + i)), hi), lo);
+        const float32x4_t b = vmaxq_f32(vminq_f32(vmulq_f32(f, vld1q_f32(out_buffer + i + 4)), hi), lo);
+        vst1q_s16(xq + i, vcombine_s16(vmovn_s32(vcvtnq_s32_f32(a)), vmovn_s32(vcvtnq_s32_f32(b))));
+    }
+#elif defined(LACE_AVX2_H)
+    osce_scale_out_avx2(xq, out_buffer);
+#else
+    for (i = 0; i < 320; i++)
+    {
+        float tmp = 32768.f * out_buffer[i];
+        if (tmp > 32767.f) tmp = 32767.f;
+        if (tmp < -32767.f) tmp = -32767.f;
+        xq[i] = float2int(tmp);
+    }
+#endif
+#else
     /* scale output */
     for (i = 0; i < 320; i++)
     {
@@ -1677,6 +2485,7 @@ void osce_enhance_frame(
         if (tmp < -32767.f) tmp = -32767.f;
         xq[i] = float2int(tmp);
     }
+#endif
 
 }
 

@@ -32,6 +32,9 @@
 
 #include "laplace.h"
 #include "mathops.h"
+#ifdef OPUS_FAST
+#include "entenc_inline.h"
+#endif
 
 /* The minimum probability of an energy delta (out of 32768). */
 #define LAPLACE_LOG_MINP (0)
@@ -133,6 +136,69 @@ int ec_laplace_decode(ec_dec *dec, unsigned fs, int decay)
    return val;
 }
 
+#ifdef OPUS_FAST
+/* ec_enc_normalize() on local copies of rng and val, with the usual byte written here */
+static OPUS_INLINE void enc_normalize_local(ec_enc *enc, opus_uint32 *rng, opus_uint32 *val)
+{
+   while (*rng <= EC_CODE_BOT)
+   {
+      int c = (int)(*val>>EC_CODE_SHIFT);
+      if (c != EC_SYM_MAX && enc->ext == 0 && enc->rem >= 0 && enc->offs+enc->end_offs < enc->storage)
+      {
+         enc->buf[enc->offs++] = (unsigned char)(enc->rem+(c>>EC_SYM_BITS));
+         enc->rem = c&EC_SYM_MAX;
+      }
+      else
+      {
+         opus_uint16 sym = (opus_uint16)c;
+         ec_enc_carry_out_list(enc, &sym, 1);
+      }
+      *val = (*val<<EC_SYM_BITS)&(EC_CODE_TOP-1);
+      *rng <<= EC_SYM_BITS;
+      enc->nbits_total += EC_SYM_BITS;
+   }
+}
+
+/* the range coder works on local copies, and the table of the size is computed only as far as it is used */
+void ec_laplace_encode_p0(ec_enc *enc, int value, opus_uint16 p0, opus_uint16 decay)
+{
+   opus_uint32 rng = enc->rng;
+   opus_uint32 val = enc->val;
+   opus_uint32 r = rng>>15;
+   opus_uint32 icdf0 = 32768-p0;
+   if (value == 0)
+   {
+      rng -= IMUL32(r, icdf0);
+      enc_normalize_local(enc, &rng, &val);
+   }
+   else
+   {
+      opus_uint32 half = icdf0>>1;
+      opus_uint32 neg = -(opus_uint32)(value < 0);
+      opus_uint32 hi = icdf0-((icdf0-half)&neg);
+      /* positive: icdf0 to half; negative: half to 0 */
+      val += rng-IMUL32(r, hi);
+      rng = IMUL32(r, hi-(half&~neg));
+      enc_normalize_local(enc, &rng, &val);
+      value = abs(value)-1;
+      do {
+         opus_uint32 c = IMAX(7, decay);
+         r = rng>>15;
+         if (value == 0) rng -= IMUL32(r, c);
+         else
+         {
+            opus_uint32 prev;
+            int i = 1;
+            int n = IMIN(value, 7);
+            do {
+               prev = c;
+               c = i < 7 ? IMAX((opus_uint32)(7-i), (c*decay)>>15) : 0;
+            } while (i++ < n);
+            val += rng-IMUL32(r, prev);
+            rng = IMUL32(r, prev-c);
+         }
+         enc_normalize_local(enc, &rng, &val);
+#else
 void ec_laplace_encode_p0(ec_enc *enc, int value, opus_uint16 p0, opus_uint16 decay)
 {
    int s;
@@ -156,9 +222,14 @@ void ec_laplace_encode_p0(ec_enc *enc, int value, opus_uint16 p0, opus_uint16 de
       value--;
       do {
          ec_enc_icdf16(enc, IMIN(value, 7), icdf, 15);
+#endif
          value -= 7;
       } while (value >= 0);
    }
+#ifdef OPUS_FAST
+   enc->rng = rng;
+   enc->val = val;
+#endif
 }
 
 int ec_laplace_decode_p0(ec_dec *dec, opus_uint16 p0, opus_uint16 decay)

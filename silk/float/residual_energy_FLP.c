@@ -30,6 +30,17 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "main_FLP.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/energy_FLP_neon.h"
+#define ENERGY_TO_FLOAT( x, n, scale ) energy_to_float( x, n, scale )
+#else
+#ifdef OPUS_FAST
+#define ENERGY_TO_FLOAT( x, n, scale ) ( (silk_float)( ( scale ) * silk_energy_FLP( x, n ) ) )
+#endif
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/inner_products_avx2.h"
+#endif
 
 #define MAX_ITERATIONS_RESIDUAL_NRG         10
 #define REGULARIZATION_FACTOR               1e-8f
@@ -104,8 +115,32 @@ void silk_residual_energy_FLP(
     LPC_res_ptr = LPC_res + LPC_order;
     shift = LPC_order + subfr_length;
 
+#ifdef OPUS_X86_COPY_AVX2
+    /* the four energies at once */
+    if( nb_subfr == MAX_NB_SUBFR ) {
+        silk_float LPC_res2[ ( MAX_FRAME_LENGTH + MAX_NB_SUBFR * MAX_LPC_ORDER ) / 2 ];
+        const silk_float *const block[ 4 ] = { LPC_res_ptr, LPC_res_ptr + shift, LPC_res2 + LPC_order, LPC_res2 + LPC_order + shift };
+        double energy[ 4 ];
+        opus_int k;
+        silk_LPC_analysis_filter_FLP( LPC_res, a[ 0 ], x + 0 * shift, 2 * shift, LPC_order );
+        silk_LPC_analysis_filter_FLP( LPC_res2, a[ 1 ], x + 2 * shift, 2 * shift, LPC_order );
+        ip_energy4( energy, block, subfr_length );
+        for( k = 0; k < 4; k++ ) nrgs[ k ] = ( silk_float )( gains[ k ] * gains[ k ] * energy[ k ] );
+        return;
+    }
+#endif
+
     /* Filter input to create the LPC residual for each frame half, and measure subframe energies */
     silk_LPC_analysis_filter_FLP( LPC_res, a[ 0 ], x + 0 * shift, 2 * shift, LPC_order );
+#ifdef OPUS_FAST
+    nrgs[ 0 ] = ENERGY_TO_FLOAT( LPC_res_ptr + 0 * shift, subfr_length, gains[ 0 ] * gains[ 0 ] );
+    nrgs[ 1 ] = ENERGY_TO_FLOAT( LPC_res_ptr + 1 * shift, subfr_length, gains[ 1 ] * gains[ 1 ] );
+
+    if( nb_subfr == MAX_NB_SUBFR ) {
+        silk_LPC_analysis_filter_FLP( LPC_res, a[ 1 ], x + 2 * shift, 2 * shift, LPC_order );
+        nrgs[ 2 ] = ENERGY_TO_FLOAT( LPC_res_ptr + 0 * shift, subfr_length, gains[ 2 ] * gains[ 2 ] );
+        nrgs[ 3 ] = ENERGY_TO_FLOAT( LPC_res_ptr + 1 * shift, subfr_length, gains[ 3 ] * gains[ 3 ] );
+#else
     nrgs[ 0 ] = ( silk_float )( gains[ 0 ] * gains[ 0 ] * silk_energy_FLP( LPC_res_ptr + 0 * shift, subfr_length ) );
     nrgs[ 1 ] = ( silk_float )( gains[ 1 ] * gains[ 1 ] * silk_energy_FLP( LPC_res_ptr + 1 * shift, subfr_length ) );
 
@@ -113,5 +148,6 @@ void silk_residual_energy_FLP(
         silk_LPC_analysis_filter_FLP( LPC_res, a[ 1 ], x + 2 * shift, 2 * shift, LPC_order );
         nrgs[ 2 ] = ( silk_float )( gains[ 2 ] * gains[ 2 ] * silk_energy_FLP( LPC_res_ptr + 0 * shift, subfr_length ) );
         nrgs[ 3 ] = ( silk_float )( gains[ 3 ] * gains[ 3 ] * silk_energy_FLP( LPC_res_ptr + 1 * shift, subfr_length ) );
+#endif
     }
 }

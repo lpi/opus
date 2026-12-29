@@ -112,6 +112,13 @@ static const int tbands[NB_TBANDS+1] = {
 
 #define NB_TONAL_SKIP_BANDS 9
 
+#ifdef OPUS_FAST
+#include "arm/analysis_neon.h"
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/analysis_avx2.h"
+#endif
+
 static opus_val32 silk_resampler_down2_hp(
     opus_val32                  *S,                 /* I/O  State vector [ 2 ]                                          */
     opus_val32                  *out,               /* O    Output signal [ floor(len/2) ]                              */
@@ -192,6 +199,13 @@ static opus_val32 downmix_and_resample(downmix_func downmix, const void *_x, opu
       ret = silk_resampler_down2_hp(S, y, tmp, subframe);
    } else if (Fs == 24000) {
       OPUS_COPY(y, tmp, subframe);
+#ifdef ENC_NEON
+   } else if (Fs == 16000 && !(subframe&1)) {
+      down2_3x(S, y, tmp, subframe);
+#elif defined(OPUS_X86_COPY_AVX2)
+   } else if (Fs == 16000 && !(subframe&1)) {
+      down2_3x(S, y, tmp, subframe);
+#endif
    } else if (Fs == 16000) {
       VARDECL(opus_val32, tmp3x);
       ALLOC(tmp3x, 3*subframe, opus_val32);
@@ -477,7 +491,14 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     int remaining;
     AnalysisInfo *info;
     float hp_ener;
+#ifdef OPUS_FAST
+    float tonality2[241];
+#else
     float tonality2[240];
+#endif
+#ifdef ENC_NEON
+    float bin_raw[240];
+#endif
     float midE[8];
     float spec_variability=0;
     float band_log2[NB_TBANDS+1];
@@ -487,6 +508,11 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     float below_max_pitch;
     float above_max_pitch;
     int is_silence;
+#ifdef ENC_NEON_SUMS
+    float sums[4][BANDS4];
+#elif defined(OPUS_X86_COPY_AVX2)
+    float sums[NB_TBANDS][4], roots[NB_TBANDS+6], logs[NB_TBANDS+6];
+#endif
     SAVE_STACK;
 
     if (!tonal->initialized)
@@ -529,9 +555,18 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     is_silence = is_digital_silence32(tonal->inmem, ANALYSIS_BUF_SIZE, 1, lsb_depth);
 
     ALLOC(in, 480, kiss_fft_cpx);
+#ifdef OPUS_FAST
+    ALLOC(out, 480+1, kiss_fft_cpx); /* one more for analysis_bins_neon() */
+#else
     ALLOC(out, 480, kiss_fft_cpx);
+#endif
     ALLOC(tonality, 240, float);
     ALLOC(noisiness, 240, float);
+#ifdef ENC_NEON
+    analysis_window_neon(in, tonal->inmem);
+#elif defined(OPUS_X86_COPY_AVX2)
+    analysis_window_avx2(in, tonal->inmem, analysis_window);
+#else
     for (i=0;i<N2;i++)
     {
        float w = analysis_window[i];
@@ -540,6 +575,7 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        in[N-i-1].r = (kiss_fft_scalar)(w*tonal->inmem[N-i-1]);
        in[N-i-1].i = (kiss_fft_scalar)(w*tonal->inmem[N+N2-i-1]);
     }
+#endif
     OPUS_MOVE(tonal->inmem, tonal->inmem+ANALYSIS_BUF_SIZE-240, 240);
     remaining = len - (ANALYSIS_BUF_SIZE-tonal->mem_fill);
     tonal->hp_ener_accum = (float)downmix_and_resample(downmix, x,
@@ -567,6 +603,14 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     }
 #endif
 
+#ifdef ENC_NEON
+    out[N] = out[0];
+    analysis_bins_neon(A, dA, d2A, out, tonality, tonality2, noisiness, bin_raw);
+    tonality2[N2] = 0;
+#elif defined(OPUS_X86_COPY_AVX2)
+    out[N] = out[0];
+    analysis_bins_avx2(A, dA, d2A, out, tonality, tonality2, noisiness);
+#else
     for (i=1;i<N2;i++)
     {
        float X1r, X2r, X1i, X2i;
@@ -606,11 +650,14 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        dA[i] = d_angle2;
        d2A[i] = mod2;
     }
+#endif
+#ifndef ENC_NEON_SUMS /* else band_sums_neon() does this */
     for (i=2;i<N2-1;i++)
     {
        float tt = MIN32(tonality2[i], MAX32(tonality2[i-1], tonality2[i+1]));
        tonality[i] = .9f*MAX32(tonality[i], tt-.1f);
     }
+#endif
     frame_tonality = 0;
     max_frame_tonality = 0;
     /*tw_sum = 0;*/
@@ -643,11 +690,37 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        E = SCALE_ENER(E);
        band_log2[0] = .5f*1.442695f*(float)log(E+1e-10f);
     }
+#ifdef ENC_NEON_SUMS
+    {
+       BandTotals tot = {0, 0, 0, 0, 0, 0, 0};
+       band_sums_neon(bin_raw, tonality, tonality2, noisiness, sums);
+       if (!bands_neon(tonal, sums, logE, band_log2, &tot))
+       {
+          info->valid = 0;
+          RESTORE_STACK;
+          return;
+       }
+       frame_noisiness = tot.noisiness;
+       frame_loudness = tot.loudness;
+       relativeE = tot.relativeE;
+       frame_stationarity = tot.stationarity;
+       frame_tonality = tot.tonality;
+       max_frame_tonality = tot.max_tonality;
+       slope = tot.slope;
+    }
+#else
+#ifdef OPUS_X86_COPY_AVX2
+    band_sums_avx2(out, tonality, noisiness, sums);
+    band_logs_avx2(roots, logs, sums);
+#endif
     for (b=0;b<NB_TBANDS;b++)
     {
        float E=0, tE=0, nE=0;
        float L1, L2;
        float stationarity;
+#ifdef OPUS_X86_COPY_AVX2
+       E = sums[b][0]; tE = sums[b][1]; nE = sums[b][2];
+#else
        for (i=tbands[b];i<tbands[b+1];i++)
        {
           float binE = out[i].r*(float)out[i].r + out[N-i].r*(float)out[N-i].r
@@ -657,6 +730,7 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
           tE += binE*MAX32(0, tonality[i]);
           nE += binE*2.f*(.5f-noisiness[i]);
        }
+#endif
 #ifndef FIXED_POINT
        /* Check for extreme band energies that could cause NaNs later. */
        if (!(E<1e9f) || celt_isnan(E))
@@ -670,9 +744,15 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        tonal->E[tonal->E_count][b] = E;
        frame_noisiness += nE/(1e-15f+E);
 
+#ifdef OPUS_X86_COPY_AVX2
+       frame_loudness += roots[b];
+       logE[b] = logs[b];
+       band_log2[b+1] = .5f*1.442695f*logs[b];
+#else
        frame_loudness += (float)sqrt(E+1e-10f);
        logE[b] = (float)log(E+1e-10f);
        band_log2[b+1] = .5f*1.442695f*(float)log(E+1e-10f);
+#endif
        tonal->logE[tonal->E_count][b] = logE[b];
        if (tonal->count==0)
           tonal->highE[b] = tonal->lowE[b] = logE[b];
@@ -723,6 +803,7 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        /*printf("%f %f ", band_tonality[b], stationarity);*/
        tonal->prev_band_tonality[b] = band_tonality[b];
     }
+#endif
 
     leakage_from[0] = band_log2[0];
     leakage_to[0] = band_log2[0] - LEAKAGE_OFFSET;
@@ -753,6 +834,11 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     }
     for (;b<LEAK_BANDS;b++) info->leak_boost[b] = 0;
 
+#ifdef ENC_NEON_SUMS
+    spec_variability = spec_variability_neon(tonal->logE);
+#elif defined(OPUS_X86_COPY_AVX2)
+    spec_variability = spec_variability_avx2(tonal->logE);
+#else
     for (i=0;i<NB_FRAMES;i++)
     {
        int j;
@@ -772,6 +858,7 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        }
        spec_variability += mindist;
     }
+#endif
     spec_variability = (float)sqrt(spec_variability/NB_FRAMES/NB_TBANDS);
     bandwidth_mask = 0;
     bandwidth = 0;
@@ -788,12 +875,18 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
        /* Keep a margin of 300 Hz for aliasing */
        band_start = tbands[b];
        band_end = tbands[b+1];
+#ifdef ENC_NEON_SUMS
+       E = sums[3][b];
+#elif defined(OPUS_X86_COPY_AVX2)
+       E = sums[b][3];
+#else
        for (i=band_start;i<band_end;i++)
        {
           float binE = out[i].r*(float)out[i].r + out[N-i].r*(float)out[N-i].r
                      + out[i].i*(float)out[i].i + out[N-i].i*(float)out[N-i].i;
           E += binE;
        }
+#endif
        E = SCALE_ENER(E);
        maxE = MAX32(maxE, E);
        if (band_start < 64)

@@ -55,6 +55,12 @@ struct LPCNetPLCState {
   int loaded;
   int arch;
 
+#ifdef OPUS_FAST
+  /* what plc_dense_in and plc_gru1_input make of an input of zeros, that is
+     of a lost frame without FEC. A constant of the model, so a reset keeps it. */
+  float zero_zrh[3*PLC_GRU1_STATE_SIZE];
+#endif
+
 #define LPCNET_PLC_RESET_START fec
   float fec[PLC_MAX_FEC][NB_FEATURES];
   int fec_read_pos;
@@ -64,13 +70,23 @@ struct LPCNetPLCState {
   int analysis_gap;
   int analysis_pos;
   int predict_pos;
+#ifdef OPUS_FAST
+  opus_int16 pcm[PLC_BUF_SIZE]; /* was float, scaled to 1 */
+#else
   float pcm[PLC_BUF_SIZE];
+#endif
   int blend;
   float features[NB_TOTAL_FEATURES];
   float cont_features[CONT_VECTORS*NB_FEATURES];
   int loss_count;
   PLCNetState plc_net;
   PLCNetState plc_bak[2];
+#ifdef OPUS_FAST
+  /* pcm is a ring of frames, this is where the oldest one starts (lpcnet_plc.c, plc_frame) */
+  int pcm_start;
+  /* which of plc_bak is the older one (lpcnet_plc.c, plc_backup) */
+  int plc_older;
+#endif
 };
 
 void lpcnet_encoder_reset(LPCNetEncState *st);
@@ -78,6 +94,16 @@ void lpcnet_plc_reset_state(LPCNetPLCState *st);
 
 void preemphasis(float *y, float *mem, const float *x, float coef, int N);
 
+#ifdef OPUS_FAST
+#define PITCHDNN_MAX_FRAMES 4
+/* Not in clang builds: whether clang fuses the sums at the end of compute_pitchdnn() depends on the code around them, so there that function stays as it is. */
+#ifndef __clang__
+#define PITCHDNN_FRAMES
+void compute_pitchdnn_frames(PitchDNNState *st, float *pitch, const float (*if_features)[PITCH_IF_FEATURES], const float (*xcorr_features)[NB_XCORR_FEATURES], int n, int arch);
+#endif
+/* n frames of pcm, at most PITCHDNN_MAX_FRAMES, their features NB_TOTAL_FEATURES apart */
+void lpcnet_compute_frames_features_float(LPCNetEncState *st, const float *pcm, float *features, int n, int arch);
+#endif
 void compute_frame_features(LPCNetEncState *st, const float *in, int arch);
 
 void lpcnet_reset_signal(LPCNetState *lpcnet);

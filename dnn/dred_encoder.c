@@ -37,6 +37,9 @@
 #endif
 
 #include "dred_encoder.h"
+#ifdef OPUS_FAST
+#include "dred_symbols_tab.h"
+#endif
 #include "dred_coding.h"
 #include "celt/entenc.h"
 
@@ -44,7 +47,16 @@
 #include "float_cast.h"
 #include "os_support.h"
 #include "celt/laplace.h"
+#ifdef OPUS_FAST
+#include "celt/mfrngcod.h"
 #include "dred_rdovae_stats_data.h"
+#include "celt/arm/enc_neon_exact.h"
+#else
+#include "dred_rdovae_stats_data.h"
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/dred_encoder_avx2.h"
+#endif
 
 
 static void DRED_rdovae_init_encoder(RDOVAEEncState *enc_state)
@@ -66,12 +78,33 @@ int dred_encoder_load_model(DREDEnc* enc, const void *data, int len)
     return (ret == 0) ? OPUS_OK : OPUS_BAD_ARG;
 }
 
+#ifdef OPUS_FAST
+/* list[0] gets the number of dimensions that dred_encode_latents() does not skip, list[1 ..] these dimensions */
+static void dred_list_dims(unsigned char *list, const opus_uint8 *r, const opus_uint8 *p0, int dim)
+{
+    int i;
+    int n = 0;
+    for (i=0;i<dim;i++) if (r[i] != 0 && p0[i] != 255) list[++n] = i;
+    list[0] = n;
+}
+
 void dred_encoder_reset(DREDEnc* enc)
 {
+    int i;
+#else
+void dred_encoder_reset(DREDEnc* enc)
+{
+#endif
     OPUS_CLEAR((char*)&enc->DREDENC_RESET_START,
               sizeof(DREDEnc)-
               ((char*)&enc->DREDENC_RESET_START - (char*)enc));
     enc->input_buffer_fill = DRED_SILK_ENCODER_DELAY;
+#ifdef OPUS_FAST
+    for (i=0;i<DRED_NUM_QUANTIZATION_LEVELS;i++) {
+        dred_list_dims(enc->latent_dims[i], dred_latent_r_q8 + i*DRED_LATENT_DIM, dred_latent_p0_q8 + i*DRED_LATENT_DIM, DRED_LATENT_DIM);
+        dred_list_dims(enc->state_dims[i], dred_state_r_q8 + i*DRED_STATE_DIM, dred_state_p0_q8 + i*DRED_STATE_DIM, DRED_STATE_DIM);
+    }
+#endif
     lpcnet_encoder_init(&enc->lpcnet_enc_state);
     DRED_rdovae_init_encoder(&enc->rdovae_enc);
 }
@@ -93,6 +126,14 @@ static void dred_process_frame(DREDEnc *enc, int arch)
     float input_buffer[2*DRED_NUM_FEATURES] = {0};
 
     celt_assert(enc->loaded);
+#ifdef OPUS_FAST
+    /* the slot of the oldest frame takes the new one */
+    enc->history_pos = (enc->history_pos + DRED_NUM_REDUNDANCY_FRAMES - 1) % DRED_NUM_REDUNDANCY_FRAMES;
+    enc->latents_sym_level[enc->history_pos] = 0;
+
+    /* calculate LPCNet features */
+    lpcnet_compute_two_frames_features_float(&enc->lpcnet_enc_state, enc->input_buffer, feature_buffer, arch);
+#else
     /* shift latents buffer */
     OPUS_MOVE(enc->latents_buffer + DRED_LATENT_DIM, enc->latents_buffer, (DRED_MAX_FRAMES - 1) * DRED_LATENT_DIM);
     OPUS_MOVE(enc->state_buffer + DRED_STATE_DIM, enc->state_buffer, (DRED_MAX_FRAMES - 1) * DRED_STATE_DIM);
@@ -100,13 +141,19 @@ static void dred_process_frame(DREDEnc *enc, int arch)
     /* calculate LPCNet features */
     lpcnet_compute_single_frame_features_float(&enc->lpcnet_enc_state, enc->input_buffer, feature_buffer, arch);
     lpcnet_compute_single_frame_features_float(&enc->lpcnet_enc_state, enc->input_buffer + DRED_FRAME_SIZE, feature_buffer + 36, arch);
+#endif
 
     /* prepare input buffer (discard LPC coefficients) */
     OPUS_COPY(input_buffer, feature_buffer, DRED_NUM_FEATURES);
     OPUS_COPY(input_buffer + DRED_NUM_FEATURES, feature_buffer + 36, DRED_NUM_FEATURES);
 
     /* run RDOVAE encoder */
+#ifdef OPUS_FAST
+    dred_rdovae_encode_dframe(&enc->rdovae_enc, &enc->model, &enc->latents_buffer[enc->history_pos*DRED_LATENT_DIM],
+        &enc->state_buffer[enc->history_pos*DRED_STATE_DIM], input_buffer, arch);
+#else
     dred_rdovae_encode_dframe(&enc->rdovae_enc, &enc->model, enc->latents_buffer, enc->state_buffer, input_buffer, arch);
+#endif
     enc->latents_buffer_fill = IMIN(enc->latents_buffer_fill+1, DRED_NUM_REDUNDANCY_FRAMES);
 }
 
@@ -128,6 +175,18 @@ void filter_df2t(const float *in, float *out, int len, float b0, const float *b,
     }
 }
 
+#ifdef ENC_NEON
+/* (float)FLOAT2INT16(x)+VERY_SMALL; the comparisons treat a NaN as the C does */
+static OPUS_INLINE float32x4_t float_int16_neon(float32x4_t x)
+{
+    const float32x4_t lo = vdupq_n_f32(-32768.f), hi = vdupq_n_f32(32767.f);
+    x = enc_mulq(x, vdupq_n_f32(CELT_SIG_SCALE));
+    x = vbslq_f32(vcgtq_f32(x, lo), x, lo);
+    x = vbslq_f32(vcltq_f32(x, hi), x, hi);
+    return vaddq_f32(vrndnq_f32(x), vdupq_n_f32(VERY_SMALL));
+}
+#endif
+
 #ifdef ENABLE_QEXT
 #define MAX_DOWNMIX_BUFFER (1920*2)
 #else
@@ -140,6 +199,19 @@ static void dred_convert_to_16k(DREDEnc *enc, const float *in, int in_len, float
     int up = 0;
     celt_assert(enc->channels*in_len <= MAX_DOWNMIX_BUFFER);
     celt_assert(in_len * (opus_int32)16000 == out_len * enc->Fs);
+#ifdef ENC_NEON
+    if (enc->Fs == 16000 && in_len%4 == 0) {
+        if (enc->channels == 1) {
+            for (i=0;i<in_len;i+=4) vst1q_f32(out+i, float_int16_neon(vld1q_f32(in+i)));
+        } else {
+            for (i=0;i<in_len;i+=4) {
+                const float32x4x2_t x = vld2q_f32(in+2*i);
+                vst1q_f32(out+i, float_int16_neon(vmulq_n_f32(vaddq_f32(x.val[0], x.val[1]), .5f)));
+            }
+        }
+        return;
+    }
+#endif
     switch(enc->Fs) {
         case 8000:
             up = 2;
@@ -167,7 +239,11 @@ static void dred_convert_to_16k(DREDEnc *enc, const float *in, int in_len, float
     celt_assert(up*in_len <= MAX_DOWNMIX_BUFFER);
     OPUS_CLEAR(downmix, up*in_len);
     if (enc->channels == 1) {
+#ifdef OPUS_X86_COPY_AVX2
+        for (i=up == 1 ? dred_float2int16_avx2(downmix, in, in_len) : 0;i<in_len;i++) downmix[up*i] = up*(float)FLOAT2INT16(in[i])+VERY_SMALL;
+#else
         for (i=0;i<in_len;i++) downmix[up*i] = up*(float)FLOAT2INT16(in[i])+VERY_SMALL;
+#endif
     } else {
         for (i=0;i<in_len;i++) downmix[up*i] = up*(float)FLOAT2INT16(.5*(in[2*i]+in[2*i+1]))+VERY_SMALL;
     }
@@ -242,9 +318,14 @@ void dred_compute_latents(DREDEnc *enc, const float *pcm, int frame_size, int ex
     }
 }
 
+#ifdef OPUS_FAST
+static void dred_quantize_latents(int *q, const float *x, const opus_uint8 *scale, const opus_uint8 *dzone, int dim, int arch) {
+    int i;
+#else
 static void dred_encode_latents(ec_enc *enc, const float *x, const opus_uint8 *scale, const opus_uint8 *dzone, const opus_uint8 *r, const opus_uint8 *p0, int dim, int arch) {
     int i;
     int q[IMAX(DRED_LATENT_DIM,DRED_STATE_DIM)];
+#endif
     float xq[IMAX(DRED_LATENT_DIM,DRED_STATE_DIM)];
     float delta[IMAX(DRED_LATENT_DIM,DRED_STATE_DIM)];
     float deadzone[IMAX(DRED_LATENT_DIM,DRED_STATE_DIM)];
@@ -261,6 +342,48 @@ static void dred_encode_latents(ec_enc *enc, const float *x, const opus_uint8 *s
         xq[i] = xq[i] - delta[i]*deadzone[i];
         q[i] = (int)floor(.5f+xq[i]);
     }
+#ifdef OPUS_FAST
+}
+
+/* ec_enc_carry_out() of entenc.c */
+static OPUS_INLINE void dred_carry_out(ec_enc *enc, int c) {
+    if (c != (int)EC_SYM_MAX) {
+        const int carry = c>>EC_SYM_BITS;
+        if (enc->rem >= 0) {
+            if (enc->offs + enc->end_offs >= enc->storage) enc->error |= -1;
+            else enc->buf[enc->offs++] = (unsigned char)(enc->rem + carry);
+        }
+        for (;enc->ext>0;enc->ext--) {
+            if (enc->offs + enc->end_offs >= enc->storage) enc->error |= -1;
+            else enc->buf[enc->offs++] = (unsigned char)(EC_SYM_MAX + carry);
+        }
+        enc->rem = c&EC_SYM_MAX;
+    } else enc->ext++;
+}
+
+#ifdef OPUS_X86_COPY_AVX2
+/* ec_laplace_encode_p0() for each value, with the range coder's state in registers */
+static void dred_encode_latents(ec_enc *enc, const int *q, const opus_uint8 *r, const opus_uint8 *p0, int dim) {
+    int i;
+    ec_enc_regs s = ec_enc_load(enc);
+    for (i=0;i<dim;i++) {
+        /* Make the impossible actually impossible. */
+        if (r[i] != 0 && p0[i] != 255) ec_enc_laplace_p0(enc, &s, q[i], p0[i]<<7, r[i]<<7);
+    }
+    ec_enc_store(enc, s);
+}
+#else
+static void dred_encode_latents(ec_enc *enc, const int *q, const opus_uint8 *r, const opus_uint8 *p0, int dim) {
+    int i;
+    for (i=0;i<dim;i++) {
+        /* Make the impossible actually impossible. */
+        if (r[i] != 0 && p0[i] != 255) ec_laplace_encode_p0(enc, q[i], p0[i]<<7, r[i]<<7);
+    }
+}
+#endif
+
+static int dred_voice_active(const unsigned char *activity_mem, int offset) {
+#else
     for (i=0;i<dim;i++) {
         /* Make the impossible actually impossible. */
         if (r[i] == 0 || p0[i] == 255) q[i] = 0;
@@ -269,6 +392,7 @@ static void dred_encode_latents(ec_enc *enc, const float *x, const opus_uint8 *s
 }
 
 static int dred_voice_active(const unsigned char *activity_mem, int offset) {
+#endif
     int i;
     for (i=0;i<16;i++) {
         if (8*offset + i >= DRED_MAX_FRAMES*4) break;
@@ -277,16 +401,249 @@ static int dred_voice_active(const unsigned char *activity_mem, int offset) {
     return 0;
 }
 
+#ifdef OPUS_FAST
+/* The state and the latents of dred_encode_silk_frame(). Returns the number of frames to send, 0 for none, with the coder as it is
+   after them. */
+static int dred_encode_payload(DREDEnc *enc, ec_enc *ec, int max_chunks, int max_bytes, int q0, int dQ, int qmax, int latent_offset, unsigned char *activity_mem, int arch) {
+#else
 int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int max_bytes, int q0, int dQ, int qmax, unsigned char *activity_mem, int arch) {
     ec_enc ec_encoder;
-
+#endif
     int q_level;
     int i;
     int offset;
+#ifndef OPUS_FAST
     int ec_buffer_fill;
+#endif
     int state_qoffset;
     ec_enc ec_bak;
     int prev_active=0;
+#ifdef OPUS_FAST
+    int dred_encoded=0;
+    int slot;
+    int state_q[DRED_STATE_DIM];
+    int q[DRED_LATENT_DIM];
+
+    state_qoffset = q0*DRED_STATE_DIM;
+    slot = (enc->history_pos + latent_offset) % DRED_NUM_REDUNDANCY_FRAMES;
+    dred_quantize_latents(
+        state_q,
+        &enc->state_buffer[slot*DRED_STATE_DIM],
+        dred_state_quant_scales_q8 + state_qoffset,
+        dred_state_dead_zone_q8 + state_qoffset,
+        DRED_STATE_DIM,
+        arch);
+    dred_encode_latents(
+        ec,
+        state_q,
+        dred_state_r_q8 + state_qoffset,
+        dred_state_p0_q8 + state_qoffset,
+        DRED_STATE_DIM);
+    if (ec_tell(ec) > 8*max_bytes) {
+      return 0;
+    }
+    ec_bak = *ec;
+    for (i = 0; i < IMIN(2*max_chunks, enc->latents_buffer_fill-latent_offset); i += 2)
+    {
+        int active;
+        q_level = compute_quantizer(q0, dQ, qmax, i/2);
+        offset = q_level * DRED_LATENT_DIM;
+
+        slot = (enc->history_pos + i+latent_offset) % DRED_NUM_REDUNDANCY_FRAMES;
+        dred_quantize_latents(
+            q,
+            &enc->latents_buffer[slot * DRED_LATENT_DIM],
+            dred_latent_quant_scales_q8 + offset,
+            dred_latent_dead_zone_q8 + offset,
+            DRED_LATENT_DIM,
+            arch
+        );
+        dred_encode_latents(
+            ec,
+            q,
+            dred_latent_r_q8 + offset,
+            dred_latent_p0_q8 + offset,
+            DRED_LATENT_DIM
+        );
+        if (ec_tell(ec) > 8*max_bytes) {
+          /* If we haven't been able to code one chunk, give up on DRED completely. */
+          if (i==0) return 0;
+          break;
+        }
+        active = dred_voice_active(activity_mem, i+latent_offset);
+        if (active || prev_active) {
+           ec_bak = *ec;
+           dred_encoded = i+2;
+        }
+        prev_active = active;
+    }
+    *ec = ec_bak;
+    return dred_encoded;
+}
+
+/* the same without unpredictable jumps. The values become symbols first, one word each:
+     bit 0        first symbol of its table: it also gets what the division of the range by 32768 leaves
+     bits 1-15    its share of the range, in units of range>>15
+     bits 16-31   the shares of the symbols before it
+   Returns their number, or -1 if they are more than max. */
+static int dred_make_symbols(opus_uint32 *sym, int max, const int *q, const opus_uint8 *r, const opus_uint8 *p0, const unsigned char *list) {
+    int i;
+    int n = 0;
+    const int coded = list[0];
+    for (i=1;i<=coded;i++) {
+        const int d = list[i], v = q[d];
+        const opus_uint32 *second = dred_symbols[r[d]];
+        /* all bits set if v is negative, and if it is not zero: with ?: gcc makes jumps */
+        const opus_uint32 neg = -((opus_uint32)v>>31), some = -(((opus_uint32)v|-(opus_uint32)v)>>31);
+        /* The table for zero, positive and negative is {z, z/2, 0} with z = 32768-p */
+        const opus_uint32 p = (opus_uint32)p0[d]<<7;
+        const opus_uint32 other = (p + ((16384-p/2)&neg))<<16 | (32768-p);
+        int value = abs(v) - 1;
+        sym[n] = ((2*p+1)&~some) | (other&some);
+        sym[n+1] = second[value&7];
+        n += 1 + (some&1);
+        if (value >= 7) {
+            sym[n-1] = second[7];
+            for (value-=7;value>=0;value-=7) {
+                /* leave two for each dimension to come */
+                if (n >= max-2*(coded-i)) return -1;
+                sym[n++] = second[IMIN(value, 7)];
+            }
+        }
+    }
+    return n;
+}
+
+typedef struct {
+    opus_uint32 rng;
+    opus_uint32 val;
+    int nbits_total;
+    int len;
+} dred_sym_enc;
+
+/* ec_enc_icdf16() with 15 bits for each symbol. The arguments of ec_enc_carry_out() go to out[]. The symbols are those of several
+   parts, as a loop for each of them ends unpredictably: part k ends before symbol end[k] and after[k] gets the coder as it is
+   then. No part is empty. Writes one more element of after[] and reads one more of end[]. */
+static void dred_encode_symbols(dred_sym_enc enc, dred_sym_enc *after, const int *end, opus_uint16 *out, const opus_uint32 *sym, int n) {
+    opus_uint32 rng = enc.rng, val = enc.val;
+    int len = enc.len, bits = enc.nbits_total;
+    int i;
+    int k = 0;
+    for (i=0;i<n;i++) {
+        const opus_uint32 s = sym[i], unit = rng>>15, rest = rng&32767, first = -(s&1);
+        /* 2*range-1. The new range is at least 256, so ec_enc_normalize() shifts by 0, 8 or 16: as often as it takes to get
+           above EC_CODE_BOT = 1<<23. */
+        const opus_uint32 x = unit*(s&0xfffe) + (2*(rest&first)-1);
+        const int shift = (32-EC_ILOG(x))&24;
+        val += unit*(s>>16) + (rest&~first);
+        out[len] = (opus_uint16)(val>>EC_CODE_SHIFT);
+        out[len+1] = (opus_uint16)((val>>(EC_CODE_SHIFT-EC_SYM_BITS))&EC_SYM_MAX);
+        /* the carry stays if nothing is shifted */
+        val = (val<<shift)&(EC_CODE_TOP-1+(shift ? 0 : EC_CODE_TOP));
+        rng = (x/2+1)<<shift;
+        len += shift>>3;
+        bits += shift;
+        after[k].rng = rng;
+        after[k].val = val;
+        after[k].nbits_total = bits;
+        after[k].len = len;
+        k += i+1 == end[k];
+    }
+}
+
+/* the chunks that are coded in one go */
+#define DRED_SYM_CHUNKS 13
+
+/* dred_encode_payload(), or -1 if it has to be done that way */
+static int dred_encode_payload_symbols(DREDEnc *enc, ec_enc *ec, int max_chunks, int max_bytes, int q0, int dQ, int qmax, int latent_offset, unsigned char *activity_mem, int arch) {
+    int i;
+    int n;
+    int parts = 1;
+    int prev_active=0;
+    int dred_encoded=0;
+    const int frames = IMIN(2*max_chunks, enc->latents_buffer_fill-latent_offset);
+    int slot = (enc->history_pos + latent_offset) % DRED_NUM_REDUNDANCY_FRAMES;
+    int q[IMAX(DRED_LATENT_DIM,DRED_STATE_DIM)];
+    int end[DRED_SYM_CHUNKS + 2];
+    opus_uint32 sym[DRED_STATE_SYMS + DRED_SYM_CHUNKS*DRED_LATENT_SYMS];
+    dred_sym_enc after[DRED_SYM_CHUNKS + 2];
+    /* at most two octets a symbol */
+    opus_uint16 out[DRED_MAX_DATA_SIZE + 2*(DRED_STATE_SYMS + DRED_SYM_CHUNKS*DRED_LATENT_SYMS) + 2];
+    dred_sym_enc s, bak;
+
+    if (max_bytes > DRED_MAX_DATA_SIZE) return -1;
+    s.rng = ec->rng;
+    s.val = ec->val;
+    s.nbits_total = ec->nbits_total;
+    s.len = 0;
+    dred_quantize_latents(q, &enc->state_buffer[slot*DRED_STATE_DIM], dred_state_quant_scales_q8 + q0*DRED_STATE_DIM,
+        dred_state_dead_zone_q8 + q0*DRED_STATE_DIM, DRED_STATE_DIM, arch);
+    n = dred_make_symbols(sym, DRED_STATE_SYMS, q, dred_state_r_q8 + q0*DRED_STATE_DIM, dred_state_p0_q8 + q0*DRED_STATE_DIM, enc->state_dims[q0]);
+    if (n <= 0) return -1;
+    /* part 0 of the first round is the state */
+    end[0] = n;
+    i = 0;
+    do {
+        const int first = i, before = parts;
+        int k;
+        for (; i < frames && i < first+2*DRED_SYM_CHUNKS; i += 2) {
+            const int q_level = compute_quantizer(q0, dQ, qmax, i/2);
+
+            /* The same frame is sent many times, mostly at the level of the time before. */
+            slot = (enc->history_pos + i+latent_offset) % DRED_NUM_REDUNDANCY_FRAMES;
+            if (enc->latents_sym_level[slot] != q_level+1) {
+                const int offset = q_level * DRED_LATENT_DIM;
+                dred_quantize_latents(q, &enc->latents_buffer[slot * DRED_LATENT_DIM], dred_latent_quant_scales_q8 + offset,
+                    dred_latent_dead_zone_q8 + offset, DRED_LATENT_DIM, arch);
+                enc->latents_nsym[slot] = dred_make_symbols(enc->latents_sym[slot], DRED_LATENT_SYMS, q, dred_latent_r_q8 + offset,
+                    dred_latent_p0_q8 + offset, enc->latent_dims[q_level]);
+                enc->latents_sym_level[slot] = q_level+1;
+            }
+            if (enc->latents_nsym[slot] <= 0) return -1;
+            OPUS_COPY(&sym[n], enc->latents_sym[slot], 32);
+            if (enc->latents_nsym[slot] > 32) OPUS_COPY(&sym[n+32], &enc->latents_sym[slot][32], DRED_LATENT_SYMS-32);
+            n += enc->latents_nsym[slot];
+            end[parts++] = n;
+        }
+        end[parts] = 0;
+        dred_encode_symbols(s, after, end, out, sym, n);
+        if (first == 0) {
+            /* ec_tell() after the state */
+            if (after[0].nbits_total - EC_ILOG(after[0].rng) > 8*max_bytes) return 0;
+            bak = after[0];
+        }
+        for (k=before;k<parts;k++) {
+            const int frame = first + 2*(k-before);
+            int active;
+            s = after[k];
+            if (s.nbits_total - EC_ILOG(s.rng) > 8*max_bytes) {
+                /* If we haven't been able to code one chunk, give up on DRED completely. */
+                if (frame==0) return 0;
+                i = frames;
+                break;
+            }
+            active = dred_voice_active(activity_mem, frame+latent_offset);
+            if (active || prev_active) {
+                bak = s;
+                dred_encoded = frame+2;
+            }
+            prev_active = active;
+        }
+        n = parts = 0;
+    } while (i < frames);
+    for (i=0;i<bak.len;i++) dred_carry_out(ec, out[i]);
+    ec->rng = bak.rng;
+    ec->val = bak.val;
+    ec->nbits_total = bak.nbits_total;
+    return dred_encoded;
+}
+
+int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int max_bytes, int q0, int dQ, int qmax, unsigned char *activity_mem, int arch) {
+    ec_enc ec_encoder;
+
+    int ec_buffer_fill;
+    ec_enc ec_bak;
+#endif
     int latent_offset;
     int extra_dred_offset=0;
     int dred_encoded=0;
@@ -330,6 +687,13 @@ int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int
       ec_encode(&ec_encoder, qmax >= 15 ? 0 : nvals + qmax - (q0 + 1),
         qmax >= 15 ? nvals : nvals + qmax - q0, 2*nvals);
     }
+#ifdef OPUS_FAST
+    ec_bak = ec_encoder;
+    dred_encoded = dred_encode_payload_symbols(enc, &ec_encoder, max_chunks, max_bytes, q0, dQ, qmax, latent_offset, activity_mem, arch);
+    if (dred_encoded < 0) {
+        ec_encoder = ec_bak;
+        dred_encoded = dred_encode_payload(enc, &ec_encoder, max_chunks, max_bytes, q0, dQ, qmax, latent_offset, activity_mem, arch);
+#else
     state_qoffset = q0*DRED_STATE_DIM;
     dred_encode_latents(
         &ec_encoder,
@@ -371,10 +735,13 @@ int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int
            dred_encoded = i+2;
         }
         prev_active = active;
+#endif
     }
     /* Avoid sending empty DRED packets. */
     if (dred_encoded==0 || (dred_encoded<=2 && extra_dred_offset)) return 0;
+#ifndef OPUS_FAST
     ec_encoder = ec_bak;
+#endif
 
     ec_buffer_fill = (ec_tell(&ec_encoder)+7)/8;
     ec_enc_shrink(&ec_encoder, ec_buffer_fill);

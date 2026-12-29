@@ -213,6 +213,22 @@ static OPUS_INLINE void silk_PLC_energy(opus_int32 *energy1, opus_int *shift1, o
     RESTORE_STACK;
 }
 
+#ifdef OPUS_FAST
+#ifdef ENABLE_DEEP_PLC
+/* the seed after n times silk_RAND() */
+static OPUS_INLINE opus_int32 silk_RAND_skip( opus_int32 seed, opus_int n )
+{
+    opus_uint32 x = (opus_uint32)seed, mul = RAND_MULTIPLIER, add = RAND_INCREMENT; /* of 1, 2, 4, ... steps */
+    for( ; n > 0; n >>= 1 ) {
+        if( n & 1 ) x = x * mul + add;
+        add *= mul + 1;
+        mul *= mul;
+    }
+    return (opus_int32)x;
+}
+#endif
+#endif
+
 static OPUS_INLINE void silk_PLC_conceal(
     silk_decoder_state                  *psDec,             /* I/O Decoder state        */
     silk_decoder_control                *psDecCtrl,         /* I/O Decoder control      */
@@ -240,7 +256,20 @@ static OPUS_INLINE void silk_PLC_conceal(
     VARDECL( opus_int32, sLTP_Q14 );
     silk_PLC_struct *psPLC = &psDec->sPLC;
     opus_int32 prevGain_Q10[2];
+#ifdef OPUS_FAST
+    /* the deep PLC overwrites the frame and the LPC state, so then the signal below is not computed at all: only the
+       gains, the pitch lag and the random seed move on */
+    opus_int   run_deep_plc = 0;
     SAVE_STACK;
+
+#ifdef ENABLE_DEEP_PLC
+    if ( lpcnet != NULL && lpcnet->loaded && psDec->sPLC.fs_kHz == 16 ) {
+        run_deep_plc = psDec->sPLC.enable_deep_plc || lpcnet->fec_fill_pos > lpcnet->fec_read_pos;
+    }
+#endif
+#else
+    SAVE_STACK;
+#endif
 
     ALLOC( sLTP_Q14, psDec->ltp_mem_length + psDec->frame_length, opus_int32 );
 #ifdef SMALL_FOOTPRINT
@@ -257,6 +286,10 @@ static OPUS_INLINE void silk_PLC_conceal(
        silk_memset( psPLC->prevLPC_Q12, 0, sizeof( psPLC->prevLPC_Q12 ) );
     }
 
+#ifdef OPUS_FAST
+    rand_ptr = psDec->exc_Q14;
+    if( !run_deep_plc ) {
+#endif
     silk_PLC_energy(&energy1, &shift1, &energy2, &shift2, psDec->exc_Q14, prevGain_Q10, psDec->subfr_length, psDec->nb_subfr);
 
     if( silk_RSHIFT( energy1, shift2 ) < silk_RSHIFT( energy2, shift1 ) ) {
@@ -265,6 +298,9 @@ static OPUS_INLINE void silk_PLC_conceal(
     } else {
         /* Second sub-frame has lowest energy */
         rand_ptr = &psDec->exc_Q14[ silk_max_int( 0, psPLC->nb_subfr * psPLC->subfr_length - RAND_BUF_SIZE ) ];
+#ifdef OPUS_FAST
+    }
+#endif
     }
 
     /* Set up Gain to random noise component */
@@ -317,6 +353,9 @@ static OPUS_INLINE void silk_PLC_conceal(
     /* Rewhiten LTP state */
     idx = psDec->ltp_mem_length - lag - psDec->LPC_order - LTP_ORDER / 2;
     celt_assert( idx > 0 );
+#ifdef OPUS_FAST
+    if( !run_deep_plc ) {
+#endif
     silk_LPC_analysis_filter( &sLTP[ idx ], &psDec->outBuf[ idx ], A_Q12, psDec->ltp_mem_length - idx, psDec->LPC_order, arch );
     /* Scale LTP state */
     inv_gain_Q30 = silk_INVERSE32_varQ( psPLC->prevGain_Q16[ 1 ], 46 );
@@ -324,6 +363,9 @@ static OPUS_INLINE void silk_PLC_conceal(
     for( i = idx + psDec->LPC_order; i < psDec->ltp_mem_length; i++ ) {
         sLTP_Q14[ i ] = silk_SMULWB( inv_gain_Q30, sLTP[ i ] );
     }
+#ifdef OPUS_FAST
+    }
+#endif
 
     /***************************/
     /* LTP synthesis filtering */
@@ -331,7 +373,11 @@ static OPUS_INLINE void silk_PLC_conceal(
     for( k = 0; k < psDec->nb_subfr; k++ ) {
         /* Set up pointer */
         pred_lag_ptr = &sLTP_Q14[ sLTP_buf_idx - lag + LTP_ORDER / 2 ];
+#ifdef OPUS_FAST
+        for( i = 0; i < psDec->subfr_length && !run_deep_plc; i++ ) {
+#else
         for( i = 0; i < psDec->subfr_length; i++ ) {
+#endif
             /* Unrolled loop */
             /* Avoids introducing a bias because silk_SMLAWB() always rounds to -inf */
             LTP_pred_Q12 = 2;
@@ -367,10 +413,20 @@ static OPUS_INLINE void silk_PLC_conceal(
     /***************************/
     sLPC_Q14_ptr = &sLTP_Q14[ psDec->ltp_mem_length - MAX_LPC_ORDER ];
 
+#ifdef OPUS_FAST
+#ifdef ENABLE_DEEP_PLC
+    if( run_deep_plc ) rand_seed = silk_RAND_skip( rand_seed, psDec->nb_subfr * psDec->subfr_length );
+#endif
+#endif
+
     /* Copy LPC state */
     silk_memcpy( sLPC_Q14_ptr, psDec->sLPC_Q14_buf, MAX_LPC_ORDER * sizeof( opus_int32 ) );
 #ifdef ENABLE_OSCE
+#ifdef OPUS_FAST
+    if( psDec->lossCnt == 0 && !run_deep_plc ) {
+#else
     if( psDec->lossCnt == 0 ) {
+#endif
         for( i = 0; i < MAX_LPC_ORDER; i++ ) {
             sLPC_Q14_ptr[ i ] = silk_ADD_SAT32( sLPC_Q14_ptr[ i ], silk_SMULWW( inv_gain_Q30,
                 psPLC->prev_osce_out[ i ] - psDec->outBuf[ psDec->ltp_mem_length - MAX_LPC_ORDER + i ] ) );
@@ -379,7 +435,11 @@ static OPUS_INLINE void silk_PLC_conceal(
 #endif
 
     celt_assert( psDec->LPC_order >= 10 ); /* check that unrolling works */
+#ifdef OPUS_FAST
+    for( i = 0; i < psDec->frame_length && !run_deep_plc; i++ ) {
+#else
     for( i = 0; i < psDec->frame_length; i++ ) {
+#endif
         /* partly unrolled */
         /* Avoids introducing a bias because silk_SMLAWB() always rounds to -inf */
         LPC_pred_Q10 = silk_RSHIFT( psDec->LPC_order, 1 );
@@ -406,13 +466,19 @@ static OPUS_INLINE void silk_PLC_conceal(
     }
 #ifdef ENABLE_DEEP_PLC
     if ( lpcnet != NULL && lpcnet->loaded && psDec->sPLC.fs_kHz == 16 ) {
+#ifndef OPUS_FAST
         int run_deep_plc = psDec->sPLC.enable_deep_plc || lpcnet->fec_fill_pos > lpcnet->fec_read_pos;
+#endif
         if( run_deep_plc ) {
             for( k = 0; k < psDec->nb_subfr; k += 2 ) {
                 lpcnet_plc_conceal( lpcnet, frame + k * psDec->subfr_length );
             }
             /* We *should* be able to copy only from psDec->frame_length-MAX_LPC_ORDER, i.e. the last MAX_LPC_ORDER samples. */
+#ifdef OPUS_FAST
+            for( i = psDec->frame_length - MAX_LPC_ORDER; i < psDec->frame_length; i++ ) { /* and now it does */
+#else
             for( i = 0; i < psDec->frame_length; i++ ) {
+#endif
                 sLPC_Q14_ptr[ MAX_LPC_ORDER + i ] = (int)floor(.5 + frame[ i ] * (float)(1 << 24) / prevGain_Q10[ 1 ] );
             }
         } else {

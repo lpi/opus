@@ -40,7 +40,7 @@
 #include "os_support.h"
 
 
-#if defined(OPUS_ARM_MAY_HAVE_NEON_INTR)
+#if defined(OPUS_ARM_MAY_HAVE_NEON_INTR) && !defined(OPUS_ARM_NEON_EXACT)
 #include "arm/mathops_arm.h"
 #endif
 

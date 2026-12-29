@@ -31,6 +31,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/pulse_coder_avx2.h"
+#endif
+
 /*#define silk_enc_map(a)                ((a) > 0 ? 1 : 0)*/
 /*#define silk_dec_map(a)                ((a) > 0 ? 1 : -1)*/
 /* shifting avoids if-statement */
@@ -61,11 +65,17 @@ void silk_encode_signs(
         p = sum_pulses[ i ];
         if( p > 0 ) {
             icdf[ 0 ] = icdf_ptr[ silk_min( p & 0x1F, 6 ) ];
+#ifdef OPUS_X86_COPY_AVX2
+            /* without branches on the signs */
+            (void)j;
+            encode_signs_avx2( psRangeEnc, q_ptr, icdf[ 0 ] );
+#else
             for( j = 0; j < SHELL_CODEC_FRAME_LENGTH; j++ ) {
                 if( q_ptr[ j ] != 0 ) {
                     ec_enc_icdf( psRangeEnc, silk_enc_map( q_ptr[ j ]), icdf, 8 );
                 }
             }
+#endif
         }
         q_ptr += SHELL_CODEC_FRAME_LENGTH;
     }
@@ -95,6 +105,11 @@ void silk_decode_signs(
         p = sum_pulses[ i ];
         if( p > 0 ) {
             icdf[ 0 ] = icdf_ptr[ silk_min( p & 0x1F, 6 ) ];
+#ifdef OPUS_X86_COPY_AVX2
+            /* without branches on the signs */
+            (void)j;
+            decode_signs_avx2( psRangeDec, q_ptr, icdf[ 0 ] );
+#else
             for( j = 0; j < SHELL_CODEC_FRAME_LENGTH; j++ ) {
                 if( q_ptr[ j ] > 0 ) {
                     /* attach sign */
@@ -109,6 +124,7 @@ void silk_decode_signs(
 #endif
                 }
             }
+#endif
         }
         q_ptr += SHELL_CODEC_FRAME_LENGTH;
     }

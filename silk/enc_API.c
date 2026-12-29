@@ -45,7 +45,22 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "dred_encoder.h"
 #endif
 
+#ifdef OPUS_FAST
+/* the first samples of a RES2INT16() loop */
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/res2int16_neon.h"
+#define RES2INT16_START( out, in, n, stride ) res2int16_neon( out, in, n, stride )
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/pcm_avx2.h"
+#define RES2INT16_START( out, in, n, stride ) pcm_float2int16_avx2( out, in, n, stride )
+#else
+#define RES2INT16_START( out, in, n, stride ) 0
+#endif
+
 /***************************************/
+#else
+/***************************************/
+#endif
 /* Read control structure from encoder */
 /***************************************/
 static opus_int silk_QueryEncoder(                      /* O    Returns error code                              */
@@ -290,7 +305,11 @@ opus_int silk_Encode(                                   /* O    Returns error co
         /* Resample and write to buffer */
         if( encControl->nChannelsAPI == 2 && encControl->nChannelsInternal == 2 ) {
             opus_int id = psEnc->state_Fxx[ 0 ].sCmn.nFramesEncoded;
+#ifdef OPUS_FAST
+            for( n = RES2INT16_START( buf, samplesIn, nSamplesFromInput, 2 ); n < nSamplesFromInput; n++ ) {
+#else
             for( n = 0; n < nSamplesFromInput; n++ ) {
+#endif
                 buf[ n ] = RES2INT16(samplesIn[ 2 * n ]);
             }
             /* Making sure to start both resamplers from the same state when switching from mono to stereo */
@@ -304,7 +323,11 @@ opus_int silk_Encode(                                   /* O    Returns error co
 
             nSamplesToBuffer  = psEnc->state_Fxx[ 1 ].sCmn.frame_length - psEnc->state_Fxx[ 1 ].sCmn.inputBufIx;
             nSamplesToBuffer  = silk_min( nSamplesToBuffer, 10 * nBlocksOf10ms * psEnc->state_Fxx[ 1 ].sCmn.fs_kHz );
+#ifdef OPUS_FAST
+            for( n = RES2INT16_START( buf, &samplesIn[ 1 ], nSamplesFromInput, 2 ); n < nSamplesFromInput; n++ ) {
+#else
             for( n = 0; n < nSamplesFromInput; n++ ) {
+#endif
                 buf[ n ] = RES2INT16(samplesIn[ 2 * n + 1 ]);
             }
             ret += silk_resampler( &psEnc->state_Fxx[ 1 ].sCmn.resampler_state,
@@ -334,7 +357,11 @@ opus_int silk_Encode(                                   /* O    Returns error co
             psEnc->state_Fxx[ 0 ].sCmn.inputBufIx += nSamplesToBuffer;
         } else {
             celt_assert( encControl->nChannelsAPI == 1 && encControl->nChannelsInternal == 1 );
+#ifdef OPUS_FAST
+            for( n = RES2INT16_START( buf, samplesIn, nSamplesFromInput, 1 ); n < nSamplesFromInput; n++ ) {
+#else
             for( n = 0; n < nSamplesFromInput; n++ ) {
+#endif
                 buf[n] = RES2INT16(samplesIn[n]);
             }
             ret += silk_resampler( &psEnc->state_Fxx[ 0 ].sCmn.resampler_state,

@@ -31,6 +31,16 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "typedef.h"
 #include "SigProc_FLP.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/inner_products_neon.h"
+#include "arm/autocorrelation_FLP_neon.h"
+#define MAX_DOUBLES 384     /* FIND_PITCH_LPC_WIN_MAX, the longest input of the encoder */
+#define MAX_TAPS     25     /* MAX_SHAPE_LPC_ORDER + 1 */
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/inner_products_avx2.h"
+#define MAX_DOUBLES 384     /* FIND_PITCH_LPC_WIN_MAX, the longest input of the encoder */
+#define MAX_TAPS     25     /* MAX_SHAPE_LPC_ORDER + 1 */
+#endif
 
 /* compute autocorrelation */
 void silk_autocorrelation_FLP(
@@ -47,6 +57,33 @@ void silk_autocorrelation_FLP(
         correlationCount = inputDataSize;
     }
 
+#if defined(OPUS_ARM_NEON_EXACT)
+    if( inputDataSize == ACF_LEN && correlationCount == ACF_LAGS && acf_even_odd( results, inputData ) ) {
+        return;
+    }
+    /* eight taps at a time */
+    if( inputDataSize <= MAX_DOUBLES && correlationCount <= MAX_TAPS ) {
+        double x[ MAX_DOUBLES + 1 ], r[ MAX_TAPS + 1 ];
+        ip_to_double( x, inputData, inputDataSize );
+        x[ inputDataSize ] = 0;
+        ip_autocorr( r, x, inputDataSize, 0, correlationCount );
+        for( i = 0; i < correlationCount; i++ ) {
+            results[ i ] = (silk_float)r[ i ];
+        }
+        return;
+    }
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* eight taps at a time */
+    if( inputDataSize <= MAX_DOUBLES && correlationCount <= MAX_TAPS ) {
+        double x[ MAX_DOUBLES + IP_PAD ], r[ MAX_TAPS + IP_PAD ];
+        ip_to_double( x, inputData, inputDataSize );
+        ip_autocorr( r, x, inputDataSize, 0, correlationCount );
+        for( i = 0; i < correlationCount; i++ ) {
+            results[ i ] = (silk_float)r[ i ];
+        }
+        return;
+    }
+#endif
     for( i = 0; i < correlationCount; i++ ) {
         results[ i ] =  (silk_float)silk_inner_product_FLP( inputData, inputData + i, inputDataSize - i, arch );
     }

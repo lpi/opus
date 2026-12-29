@@ -45,6 +45,11 @@
 #define OPUS_CUSTOM 1
 #endif
 
+#if defined(OPUS_ARM_NEON_EXACT) && !defined(FIXED_POINT) && !defined(ENABLE_PFA)
+#include "arm/kiss_fft_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2) && !defined(FIXED_POINT) && !defined(ENABLE_PFA)
+#include "x86/kiss_fft_avx2.h"
+#endif
 
 #if defined(ENABLE_PFA)
 extern void opus_fft_pfa_c(const kiss_fft_state *st, const kiss_fft_cpx *fin, kiss_fft_cpx *fout ARG_FIXED(int downshift));
@@ -443,6 +448,10 @@ static void compute_twiddles(kiss_twiddle_cpx *twiddles, int nfft)
 #endif
 }
 
+#ifdef OPUS_FAST
+static arch_fft_state computed_twiddles;
+#endif
+
 int opus_fft_alloc_arch_c(kiss_fft_state *st) {
    (void)st;
    return 0;
@@ -529,6 +538,10 @@ kiss_fft_state *opus_fft_alloc_twiddles(int nfft,void * mem,size_t * lenmem,
         /* Initialize architecture specific fft parameters */
         if (opus_fft_alloc_arch(st, arch))
             goto fail;
+#ifdef OPUS_FAST
+        /* The twiddles are computed here: not the kernels' tables to the last bit (see opus_fft_c()) */
+        st->arch_fft = &computed_twiddles;
+#endif
     }
     return st;
 fail:
@@ -672,6 +685,20 @@ void opus_fft_c(const kiss_fft_state *st,const kiss_fft_cpx *fin,kiss_fft_cpx *f
 #endif
 #endif
 
+#ifdef OPUS_FAST
+#if defined(KISS_FFT_NEON_H)
+   /* The two sizes that run once per frame or more, same bits. Their tables are those of the static states;
+      the state of a custom mode has twiddles of its own. */
+   celt_assert2 (fin != fout, "In-place FFT not supported");
+   if (st->nfft == 320 && st->arch_fft == NULL) { opus_fft320_neon(fin, st->scale, (float *)fout); return; }
+   if (st->nfft == 480 && st->arch_fft == NULL) { opus_fft480_neon(fin, st->scale, (float *)fout); return; }
+#elif defined(KISS_FFT_AVX2_H)
+   /* As above */
+   celt_assert2 (fin != fout, "In-place FFT not supported");
+   if (st->nfft == 320 && st->arch_fft == NULL) { opus_fft320_avx2(fin, st->scale, (float *)fout); return; }
+   if (st->nfft == 480 && st->arch_fft == NULL) { opus_fft480_avx2(fin, st->scale, (float *)fout); return; }
+#endif
+#endif
 #if !defined(ENABLE_PFA) || defined(OPUS_CUSTOM) || defined(ENABLE_DEEP_PLC) || defined(ENABLE_OSCE)
    int i;
    celt_coef scale;

@@ -31,6 +31,18 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main_FLP.h"
 #include "tuning_parameters.h"
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/energy_FLP_neon.h"
+#include "arm/LTP_correlations_neon.h"
+#define ENERGY_TO_FLOAT( x, n ) energy_to_float( x, n, 1.0 )
+#else
+#ifdef OPUS_FAST
+#define ENERGY_TO_FLOAT( x, n ) ( (silk_float)silk_energy_FLP( x, n ) )
+#endif
+#endif
+#ifdef OPUS_X86_COPY_AVX2
+#include "x86/inner_products_avx2.h"
+#endif
 
 void silk_find_LTP_FLP(
     silk_float                      XX[ MAX_NB_SUBFR * LTP_ORDER * LTP_ORDER ], /* O    Weight for LTP quantization         */
@@ -49,11 +61,32 @@ void silk_find_LTP_FLP(
 
     xX_ptr = xX;
     XX_ptr = XX;
+#ifdef OPUS_X86_COPY_AVX2
+    /* the subframes' energies at once; with two of them, each twice */
+    double energy[ 4 ];
+    const silk_float *const block[ 4 ] = { r_ptr, r_ptr + subfr_length, r_ptr + ( nb_subfr & 2 ? 0 : 2 ) * subfr_length, r_ptr + ( nb_subfr & 2 ? 1 : 3 ) * subfr_length };
+    ip_energy4( energy, block, subfr_length + LTP_ORDER );
+#endif
     for( k = 0; k < nb_subfr; k++ ) {
         lag_ptr = r_ptr - ( lag[ k ] + LTP_ORDER / 2 );
+#if defined(OPUS_ARM_NEON_EXACT)
+        if( !ltp_correlations( XX_ptr, xX_ptr, &xx, lag_ptr, r_ptr, subfr_length ) )
+#endif
+#ifdef OPUS_FAST
+        {
+            silk_corrMatrix_FLP( lag_ptr, subfr_length, LTP_ORDER, XX_ptr, arch );
+            silk_corrVector_FLP( lag_ptr, r_ptr, subfr_length, LTP_ORDER, xX_ptr, arch );
+#ifdef OPUS_X86_COPY_AVX2
+            xx = ( silk_float )energy[ k ];
+#else
+            xx = ENERGY_TO_FLOAT( r_ptr, subfr_length + LTP_ORDER );
+#endif
+        }
+#else
         silk_corrMatrix_FLP( lag_ptr, subfr_length, LTP_ORDER, XX_ptr, arch );
         silk_corrVector_FLP( lag_ptr, r_ptr, subfr_length, LTP_ORDER, xX_ptr, arch );
         xx = ( silk_float )silk_energy_FLP( r_ptr, subfr_length + LTP_ORDER );
+#endif
         temp = 1.0f / silk_max( xx, LTP_CORR_INV_MAX * 0.5f * ( XX_ptr[ 0 ] + XX_ptr[ 24 ] ) + 1.0f );
         silk_scale_vector_FLP( XX_ptr, temp, LTP_ORDER * LTP_ORDER );
         silk_scale_vector_FLP( xX_ptr, temp, LTP_ORDER );

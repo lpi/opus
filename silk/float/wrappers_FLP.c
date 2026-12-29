@@ -31,6 +31,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main_FLP.h"
 
+#ifdef OPUS_ARM_NEON_EXACT
+#include <arm_neon.h>
+#endif
+
 /* Wrappers. Calls flp / fix code */
 
 /* Convert AR filter coefficients to NLSF parameters */
@@ -90,6 +94,30 @@ void silk_process_NLSFs_FLP(
     }
 }
 
+#ifdef OPUS_FAST
+/* out[ i ] = (opus_int16)silk_float2int( in[ i ] * scale ), eight at a time. The
+ * same two operations per value as the C, and vmovn_s32() keeps the low half as the cast does. */
+static OPUS_INLINE void silk_NSQ_scale_to_int16(
+    opus_int16                      out[],                              /* O    Converted values                            */
+    const silk_float                in[],                               /* I    Values to convert                           */
+    const silk_float                scale,                              /* I    Multiplier                                  */
+    const opus_int                  length                              /* I    Number of values                            */
+)
+{
+    opus_int i = 0;
+#ifdef OPUS_ARM_NEON_EXACT
+    for( ; i < length - 7; i += 8 ) {
+        int32x4_t lo = vcvtnq_s32_f32( vmulq_n_f32( vld1q_f32( in + i ),     scale ) );
+        int32x4_t hi = vcvtnq_s32_f32( vmulq_n_f32( vld1q_f32( in + i + 4 ), scale ) );
+        vst1q_s16( out + i, vmovn_high_s32( vmovn_s32( lo ), hi ) );
+    }
+#endif
+    for( ; i < length; i++ ) {
+        out[ i ] = (opus_int16)silk_float2int( in[ i ] * scale );
+    }
+}
+#endif
+
 /****************************************/
 /* Floating-point Silk NSQ wrapper      */
 /****************************************/
@@ -119,9 +147,13 @@ void silk_NSQ_wrapper_FLP(
     /* Convert control struct to fix control struct */
     /* Noise shape parameters */
     for( i = 0; i < psEnc->sCmn.nb_subfr; i++ ) {
+#ifdef OPUS_FAST
+        silk_NSQ_scale_to_int16( &AR_Q13[ i * MAX_SHAPE_LPC_ORDER ], &psEncCtrl->AR[ i * MAX_SHAPE_LPC_ORDER ], 8192.0f, psEnc->sCmn.shapingLPCOrder );
+#else
         for( j = 0; j < psEnc->sCmn.shapingLPCOrder; j++ ) {
             AR_Q13[ i * MAX_SHAPE_LPC_ORDER + j ] = silk_float2int( psEncCtrl->AR[ i * MAX_SHAPE_LPC_ORDER + j ] * 8192.0f );
         }
+#endif
     }
 
     for( i = 0; i < psEnc->sCmn.nb_subfr; i++ ) {
@@ -133,6 +165,12 @@ void silk_NSQ_wrapper_FLP(
     Lambda_Q10 = ( opus_int )silk_float2int( psEncCtrl->Lambda * 1024.0f );
 
     /* prediction and coding parameters */
+#ifdef OPUS_FAST
+    silk_NSQ_scale_to_int16( LTPCoef_Q14, psEncCtrl->LTPCoef, 16384.0f, psEnc->sCmn.nb_subfr * LTP_ORDER );
+
+    for( j = 0; j < 2; j++ ) {
+        silk_NSQ_scale_to_int16( PredCoef_Q12[ j ], psEncCtrl->PredCoef[ j ], 4096.0f, psEnc->sCmn.predictLPCOrder );
+#else
     for( i = 0; i < psEnc->sCmn.nb_subfr * LTP_ORDER; i++ ) {
         LTPCoef_Q14[ i ] = (opus_int16)silk_float2int( psEncCtrl->LTPCoef[ i ] * 16384.0f );
     }
@@ -141,6 +179,7 @@ void silk_NSQ_wrapper_FLP(
         for( i = 0; i < psEnc->sCmn.predictLPCOrder; i++ ) {
             PredCoef_Q12[ j ][ i ] = (opus_int16)silk_float2int( psEncCtrl->PredCoef[ j ][ i ] * 4096.0f );
         }
+#endif
     }
 
     for( i = 0; i < psEnc->sCmn.nb_subfr; i++ ) {
@@ -155,9 +194,24 @@ void silk_NSQ_wrapper_FLP(
     }
 
     /* Convert input to fix */
+#ifdef OPUS_X86_COPY_AVX2 /* float2int() of eight, of which the low halves stay */
+    i = 0;
+    for( ; i < psEnc->sCmn.frame_length - 7; i += 8 ) {
+        const __m256i v = _mm256_shuffle_epi8( _mm256_cvtps_epi32( _mm256_loadu_ps( &x[ i ] ) ), _mm256_set1_epi64x( 0x0D0C090805040100 ) );
+        _mm_storeu_si128( (__m128i *)&x16[ i ], _mm256_castsi256_si128( _mm256_permute4x64_epi64( v, 0x08 ) ) );
+    }
+    for( ; i < psEnc->sCmn.frame_length; i++ ) {
+        x16[ i ] = silk_float2int( x[ i ] );
+    }
+#else
+#ifdef OPUS_FAST
+    silk_NSQ_scale_to_int16( x16, x, 1.0f, psEnc->sCmn.frame_length );
+#else
     for( i = 0; i < psEnc->sCmn.frame_length; i++ ) {
         x16[ i ] = silk_float2int( x[ i ] );
     }
+#endif
+#endif
 
     /* Call NSQ */
     if( psEnc->sCmn.nStatesDelayedDecision > 1 || psEnc->sCmn.warping_Q16 > 0 ) {

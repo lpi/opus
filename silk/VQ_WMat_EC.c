@@ -31,6 +31,12 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 
+#if defined(OPUS_ARM_NEON_EXACT)
+#include "arm/VQ_WMat_EC_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/VQ_WMat_EC_avx2.h"
+#endif
+
 /* Entropy constrained matrix-weighted VQ, hard-coded to 5-element vectors, for a single input data vector */
 void silk_VQ_WMat_EC_c(
     opus_int8                   *ind,                           /* O    index of best codebook vector               */
@@ -47,6 +53,13 @@ void silk_VQ_WMat_EC_c(
     const opus_int              L                               /* I    number of vectors in codebook               */
 )
 {
+#if defined(OPUS_ARM_NEON_EXACT)
+    /* four codebook vectors at a time */
+    vq_wmat_ec_neon( ind, res_nrg_Q15, rate_dist_Q8, gain_Q7, XX_Q17, xX_Q17, cb_Q7, cb_gain_Q7, cl_Q5, subfr_len, max_gain_Q7, L );
+#elif defined(OPUS_X86_COPY_AVX2)
+    /* eight codebook vectors at a time */
+    vq_wmat_ec_avx2( ind, res_nrg_Q15, rate_dist_Q8, gain_Q7, XX_Q17, xX_Q17, cb_Q7, cb_gain_Q7, cl_Q5, subfr_len, max_gain_Q7, L );
+#else
     opus_int   k, gain_tmp_Q7;
     const opus_int8 *cb_row_Q7;
     opus_int32 neg_xX_Q24[ 5 ];
@@ -128,4 +141,5 @@ void silk_VQ_WMat_EC_c(
         /* Go to next cbk vector */
         cb_row_Q7 += LTP_ORDER;
     }
+#endif
 }

@@ -33,6 +33,9 @@
 #include "stack_alloc.h"
 #include "mathops.h"
 #include "pitch.h"
+#if defined(OPUS_X86_COPY_AVX2) && !defined(FIXED_POINT)
+#include "x86/celt_fir_avx2.h"
+#endif
 
 void _celt_lpc(
       opus_val16       *_lpc, /* out: [0...p-1] LPC coefficients      */
@@ -154,7 +157,11 @@ void celt_fir_c(
    ALLOC(rnum, ord, opus_val16);
    for(i=0;i<ord;i++)
       rnum[i] = num[ord-i-1];
+#if defined(OPUS_X86_COPY_AVX2) && !defined(FIXED_POINT)
+   for (i=celt_fir_blocks(x, rnum, y, N, ord);i<N-3;i+=4)
+#else
    for (i=0;i<N-3;i+=4)
+#endif
    {
       opus_val32 sum[4];
       sum[0] = SHL32(EXTEND32(x[i  ]), SIG_SHIFT);

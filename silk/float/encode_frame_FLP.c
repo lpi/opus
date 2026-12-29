@@ -33,13 +33,29 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "main_FLP.h"
 #include "tuning_parameters.h"
 #include "stack_alloc.h"
+#ifdef OPUS_FAST
+#include "os_support.h"
+#ifdef OPUS_X86_COPY_AVX512
+/* the quantiser runs of the redundant copy and of the frame itself in one */
+#define NSQ8_RUNS 2
+#include "x86/NSQ_del_dec_avx512.h"
+#define NSQ_AHEAD( x ) , x
+#else
+#define NSQ_AHEAD( x )
+#endif
 
 /* Low Bitrate Redundancy (LBRR) encoding. Reuse all parameters but encode with lower bitrate */
+#else
+/* Low Bitrate Redundancy (LBRR) encoding. Reuse all parameters but encode with lower bitrate */
+#endif
 static OPUS_INLINE void silk_LBRR_encode_FLP(
     silk_encoder_state_FLP          *psEnc,                             /* I/O  Encoder state FLP                           */
     silk_encoder_control_FLP        *psEncCtrl,                         /* I/O  Encoder control FLP                         */
     const silk_float                xfw[],                              /* I    Input signal                                */
     opus_int                        condCoding                          /* I    The type of conditional coding used so far for this frame */
+#ifdef OPUS_FAST
+    NSQ_AHEAD( nsq_ahead *ahead )
+#endif
 );
 
 void silk_encode_do_VAD_FLP(
@@ -108,6 +124,9 @@ opus_int silk_encode_frame_FLP(
     opus_int16   best_gain_mult[ MAX_NB_SUBFR ];
     opus_int     best_sum[ MAX_NB_SUBFR ];
     opus_int     bits_margin;
+#ifdef OPUS_X86_COPY_AVX512
+    nsq_ahead    ahead = { 0 };
+#endif
     SAVE_STACK;
 
     /* Using ALLOC() instead of a regular stack allocation to minimize real stack use when using the pseudostack.
@@ -168,7 +187,14 @@ opus_int silk_encode_frame_FLP(
         /****************************************/
         /* Low Bitrate Redundant Encoding       */
         /****************************************/
+#ifdef OPUS_X86_COPY_AVX512
+        ahead.NSQ = &sNSQ_copy[ 1 ];    /* not in use before the end of the loop's first turn */
+#endif
+#ifdef OPUS_FAST
+        silk_LBRR_encode_FLP( psEnc, &sEncCtrl, x_frame, condCoding NSQ_AHEAD( &ahead ) );
+#else
         silk_LBRR_encode_FLP( psEnc, &sEncCtrl, x_frame, condCoding );
+#endif
 
         /* Loop over quantizer and entroy coding to control bitrate */
         maxIter = 6;
@@ -180,7 +206,12 @@ opus_int silk_encode_frame_FLP(
         gainsID_upper = -1;
         /* Copy part of the input state */
         silk_memcpy( &sRangeEnc_copy, psRangeEnc, sizeof( ec_enc ) );
+#ifdef OPUS_FAST
+        /* OPUS_MOVE() for the large blocks, the C library's functions are slower */
+        OPUS_MOVE( &sNSQ_copy[0], &psEnc->sCmn.sNSQ, 1 );
+#else
         silk_memcpy( &sNSQ_copy[0], &psEnc->sCmn.sNSQ, sizeof( silk_nsq_state ) );
+#endif
         seed_copy = psEnc->sCmn.indices.Seed;
         ec_prevLagIndex_copy = psEnc->sCmn.ec_prevLagIndex;
         ec_prevSignalType_copy = psEnc->sCmn.ec_prevSignalType;
@@ -194,7 +225,11 @@ opus_int silk_encode_frame_FLP(
                 /* Restore part of the input state */
                 if( iter > 0 ) {
                     silk_memcpy( psRangeEnc, &sRangeEnc_copy, sizeof( ec_enc ) );
+#ifdef OPUS_FAST
+                    OPUS_MOVE( &psEnc->sCmn.sNSQ, &sNSQ_copy[0], 1 );
+#else
                     silk_memcpy( &psEnc->sCmn.sNSQ, &sNSQ_copy[0], sizeof( silk_nsq_state ) );
+#endif
                     psEnc->sCmn.indices.Seed = seed_copy;
                     psEnc->sCmn.ec_prevLagIndex = ec_prevLagIndex_copy;
                     psEnc->sCmn.ec_prevSignalType = ec_prevSignalType_copy;
@@ -203,6 +238,12 @@ opus_int silk_encode_frame_FLP(
                 /*****************************************/
                 /* Noise shaping quantization            */
                 /*****************************************/
+#ifdef OPUS_X86_COPY_AVX512
+                if( iter == 0 && ahead.valid ) {
+                    OPUS_COPY( &psEnc->sCmn.sNSQ, ahead.NSQ, 1 );
+                    psEnc->sCmn.indices.Seed = ahead.Seed;
+                } else
+#endif
                 silk_NSQ_wrapper_FLP( psEnc, &sEncCtrl, &psEnc->sCmn.indices, &psEnc->sCmn.sNSQ, psEnc->sCmn.pulses, x_frame );
 
                 if ( iter == maxIter && !found_lower ) {
@@ -260,7 +301,11 @@ opus_int silk_encode_frame_FLP(
                     silk_memcpy( psRangeEnc, &sRangeEnc_copy2, sizeof( ec_enc ) );
                     celt_assert( sRangeEnc_copy2.offs <= 1275 );
                     silk_memcpy( psRangeEnc->buf, ec_buf_copy, sRangeEnc_copy2.offs );
+#ifdef OPUS_FAST
+                    OPUS_MOVE( &psEnc->sCmn.sNSQ, &sNSQ_copy[1], 1 );
+#else
                     silk_memcpy( &psEnc->sCmn.sNSQ, &sNSQ_copy[1], sizeof( silk_nsq_state ) );
+#endif
                     psEnc->sShape.LastGainIndex = LastGainIndex_copy2;
                 }
                 break;
@@ -290,7 +335,11 @@ opus_int silk_encode_frame_FLP(
                     silk_memcpy( &sRangeEnc_copy2, psRangeEnc, sizeof( ec_enc ) );
                     celt_assert( psRangeEnc->offs <= 1275 );
                     silk_memcpy( ec_buf_copy, psRangeEnc->buf, psRangeEnc->offs );
+#ifdef OPUS_FAST
+                    OPUS_MOVE( &sNSQ_copy[1], &psEnc->sCmn.sNSQ, 1 );
+#else
                     silk_memcpy( &sNSQ_copy[1], &psEnc->sCmn.sNSQ, sizeof( silk_nsq_state ) );
+#endif
                     LastGainIndex_copy2 = psEnc->sShape.LastGainIndex;
                 }
             } else {
@@ -358,8 +407,13 @@ opus_int silk_encode_frame_FLP(
     }
 
     /* Update input buffer */
+#ifdef OPUS_FAST
+    OPUS_MOVE( psEnc->x_buf, &psEnc->x_buf[ psEnc->sCmn.frame_length ],
+        psEnc->sCmn.ltp_mem_length + LA_SHAPE_MS * psEnc->sCmn.fs_kHz );
+#else
     silk_memmove( psEnc->x_buf, &psEnc->x_buf[ psEnc->sCmn.frame_length ],
         ( psEnc->sCmn.ltp_mem_length + LA_SHAPE_MS * psEnc->sCmn.fs_kHz ) * sizeof( silk_float ) );
+#endif
 
     /* Exit without entropy coding */
     if( psEnc->sCmn.prefillFlag ) {
@@ -390,6 +444,9 @@ static OPUS_INLINE void silk_LBRR_encode_FLP(
     silk_encoder_control_FLP        *psEncCtrl,                         /* I/O  Encoder control FLP                         */
     const silk_float                xfw[],                              /* I    Input signal                                */
     opus_int                        condCoding                          /* I    The type of conditional coding used so far for this frame */
+#ifdef OPUS_FAST
+    NSQ_AHEAD( nsq_ahead *ahead )
+#endif
 )
 {
     opus_int     k;
@@ -410,7 +467,11 @@ static OPUS_INLINE void silk_LBRR_encode_FLP(
         psEnc->sCmn.LBRR_flags[ psEnc->sCmn.nFramesEncoded ] = 1;
 
         /* Copy noise shaping quantizer state and quantization indices from regular encoding */
+#ifdef OPUS_FAST
+        OPUS_MOVE( &sNSQ_LBRR[0], &psEnc->sCmn.sNSQ, 1 );
+#else
         silk_memcpy( &sNSQ_LBRR[0], &psEnc->sCmn.sNSQ, sizeof( silk_nsq_state ) );
+#endif
         silk_memcpy( psIndices_LBRR, &psEnc->sCmn.indices, sizeof( SideInfoIndices ) );
 
         /* Save original gains */
@@ -437,6 +498,10 @@ static OPUS_INLINE void silk_LBRR_encode_FLP(
         /*****************************************/
         /* Noise shaping quantization            */
         /*****************************************/
+#ifdef OPUS_X86_COPY_AVX512
+        if( !silk_NSQ_wrapper_pair( psEnc, psEncCtrl, TempGains, psIndices_LBRR, &sNSQ_LBRR[0],
+                psEnc->sCmn.pulses_LBRR[ psEnc->sCmn.nFramesEncoded ], ahead, xfw ) )
+#endif
         silk_NSQ_wrapper_FLP( psEnc, psEncCtrl, psIndices_LBRR, &sNSQ_LBRR[0],
             psEnc->sCmn.pulses_LBRR[ psEnc->sCmn.nFramesEncoded ], xfw );
 

@@ -31,6 +31,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "main.h"
 #include "stack_alloc.h"
+#ifdef OPUS_ARM_NEON_EXACT
+#include "arm/decoder_neon.h"
+#elif defined(OPUS_X86_COPY_AVX2)
+#include "x86/decoder_avx2.h"
+#endif
 
 /**********************************************************/
 /* Core decoder. Performs inverse NSQ operation LTP + LPC */
@@ -76,6 +81,11 @@ void silk_decode_core(
 
     /* Decode excitation */
     rand_seed = psDec->indices.Seed;
+#ifdef OPUS_ARM_NEON_EXACT
+    silk_decode_excitation_neon( psDec->exc_Q14, pulses, rand_seed, offset_Q10, psDec->frame_length );
+#elif defined(OPUS_X86_COPY_AVX2)
+    silk_decode_excitation_avx2( psDec->exc_Q14, pulses, rand_seed, offset_Q10, psDec->frame_length );
+#else
     for( i = 0; i < psDec->frame_length; i++ ) {
         rand_seed = silk_RAND( rand_seed );
         psDec->exc_Q14[ i ] = silk_LSHIFT( (opus_int32)pulses[ i ], 14 );
@@ -92,6 +102,7 @@ void silk_decode_core(
 
         rand_seed = silk_ADD32_ovflw( rand_seed, pulses[ i ] );
     }
+#endif
 
     /* Copy LPC state */
     silk_memcpy( sLPC_Q14, psDec->sLPC_Q14_buf, MAX_LPC_ORDER * sizeof( opus_int32 ) );
@@ -117,9 +128,15 @@ void silk_decode_core(
             gain_adj_Q16 =  silk_DIV32_varQ( psDec->prev_gain_Q16, psDecCtrl->Gains_Q16[ k ], 16 );
 
             /* Scale short term state */
+#ifdef OPUS_ARM_NEON_EXACT
+            silk_scale_Q16_neon( sLPC_Q14, gain_adj_Q16, MAX_LPC_ORDER );
+#elif defined(OPUS_X86_COPY_AVX2)
+            silk_scale_Q16_avx2( sLPC_Q14, gain_adj_Q16, MAX_LPC_ORDER );
+#else
             for( i = 0; i < MAX_LPC_ORDER; i++ ) {
                 sLPC_Q14[ i ] = silk_SMULWW( gain_adj_Q16, sLPC_Q14[ i ] );
             }
+#endif
         } else {
             gain_adj_Q16 = (opus_int32)1 << 16;
         }
@@ -161,20 +178,48 @@ void silk_decode_core(
                     /* Do LTP downscaling to reduce inter-packet dependency */
                     inv_gain_Q31 = silk_LSHIFT( silk_SMULWB( inv_gain_Q31, psDecCtrl->LTP_scale_Q14 ), 2 );
                 }
+#ifdef OPUS_ARM_NEON_EXACT
+                i = lag + LTP_ORDER/2;
+                silk_scale_s16_neon( &sLTP_Q15[ sLTP_buf_idx - i ], &sLTP[ psDec->ltp_mem_length - i ], inv_gain_Q31, i );
+#elif defined(OPUS_X86_COPY_AVX2)
+                i = lag + LTP_ORDER/2;
+                silk_scale_s16_avx2( &sLTP_Q15[ sLTP_buf_idx - i ], &sLTP[ psDec->ltp_mem_length - i ], inv_gain_Q31, i );
+#else
                 for( i = 0; i < lag + LTP_ORDER/2; i++ ) {
                     sLTP_Q15[ sLTP_buf_idx - i - 1 ] = silk_SMULWB( inv_gain_Q31, sLTP[ psDec->ltp_mem_length - i - 1 ] );
                 }
+#endif
             } else {
                 /* Update LTP state when Gain changes */
                 if( gain_adj_Q16 != (opus_int32)1 << 16 ) {
+#ifdef OPUS_ARM_NEON_EXACT
+                    /* sLTP_Q15 ends with the frame: in the last subframe only what its prediction reads */
+                    i = lag + LTP_ORDER/2;
+                    silk_scale_Q16_neon( &sLTP_Q15[ sLTP_buf_idx - i ], gain_adj_Q16, k == psDec->nb_subfr - 1 ? silk_min( i, psDec->subfr_length + LTP_ORDER - 1 ) : i );
+#elif defined(OPUS_X86_COPY_AVX2)
+                    i = lag + LTP_ORDER/2;
+                    silk_scale_Q16_avx2( &sLTP_Q15[ sLTP_buf_idx - i ], gain_adj_Q16, i );
+#else
                     for( i = 0; i < lag + LTP_ORDER/2; i++ ) {
                         sLTP_Q15[ sLTP_buf_idx - i - 1 ] = silk_SMULWW( gain_adj_Q16, sLTP_Q15[ sLTP_buf_idx - i - 1 ] );
                     }
+#endif
                 }
             }
         }
 
         /* Long-term prediction */
+#ifdef OPUS_ARM_NEON_EXACT
+        if( signalType == TYPE_VOICED && lag >= 8 ) {
+            silk_LTP_synthesis_neon( pres_Q14, &sLTP_Q15[ sLTP_buf_idx ], pexc_Q14, B_Q14, lag, psDec->subfr_length );
+            sLTP_buf_idx += psDec->subfr_length;
+        } else
+#elif defined(OPUS_X86_COPY_AVX2)
+        if( signalType == TYPE_VOICED && lag >= 8 + LTP_ORDER / 2 ) {
+            silk_LTP_synthesis_avx2( pres_Q14, &sLTP_Q15[ sLTP_buf_idx ], pexc_Q14, B_Q14, lag, psDec->subfr_length );
+            sLTP_buf_idx += psDec->subfr_length;
+        } else
+#endif
         if( signalType == TYPE_VOICED ) {
             /* Set up pointer */
             pred_lag_ptr = &sLTP_Q15[ sLTP_buf_idx - lag + LTP_ORDER / 2 ];
@@ -200,6 +245,11 @@ void silk_decode_core(
             pres_Q14 = pexc_Q14;
         }
 
+#ifdef OPUS_ARM_NEON_EXACT /* the C loop only when something may saturate */
+        if( !silk_LPC_synthesis_neon( &sLPC_Q14[ MAX_LPC_ORDER ], pres_Q14, A_Q12_tmp, psDec->LPC_order, Gain_Q10, pxq, psDec->subfr_length ) )
+#elif defined(OPUS_X86_COPY_AVX2) /* the C loop only when something may saturate */
+        if( !silk_LPC_synthesis_avx2( &sLPC_Q14[ MAX_LPC_ORDER ], pres_Q14, A_Q12_tmp, psDec->LPC_order, Gain_Q10, pxq, psDec->subfr_length ) )
+#endif
         for( i = 0; i < psDec->subfr_length; i++ ) {
             /* Short-term prediction */
             celt_assert( psDec->LPC_order == 10 || psDec->LPC_order == 16 );
