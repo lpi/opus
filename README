@@ -1,5 +1,9 @@
 == Opus audio codec ==
 
+This is a fork of https://github.com/xiph/opus with faster code for arm64 and
+x86-64 that gives the same output as upstream's C code. See README.fast.md for
+what is different, how it is checked and how fast it is.
+
 Opus is a codec for interactive speech and audio transmission over the Internet.
 
   Opus can handle a wide range of interactive audio applications, including

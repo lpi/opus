@@ -372,6 +372,15 @@ endif
 
 
 EXTRA_DIST = opus.pc.in \
+             README.fast.md \
+             docs/BENCHMARKS.md \
+             scripts/bench.sh \
+             scripts/bench/bench.c \
+             scripts/bench/table.py \
+             scripts/check-upstream-files.py \
+             scripts/gate.sh \
+             scripts/gate/compare.c \
+             scripts/sync-upstream.sh \
              celt/x86/opus_x86_gen.py \
              scripts/osce/run_osce_tests.py \
              scripts/osce/README.md \
