@@ -1,0 +1,112 @@
+# Copyright (c) 2026 Li Pi
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+#
+# - Redistributions of source code must retain the above copyright
+# notice, this list of conditions and the following disclaimer.
+#
+# - Redistributions in binary form must reproduce the above copyright
+# notice, this list of conditions and the following disclaimer in the
+# documentation and/or other materials provided with the distribution.
+#
+# - Neither the name of Internet Society, IETF or IETF Trust, nor the
+# names of specific contributors, may be used to endorse or promote
+# products derived from this software without specific prior written
+# permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+# OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+# PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+# LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+# NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+# SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+# The fork's own checks: build, upstream's tests, and the comparison with
+# upstream's C code (scripts/gate.sh). See README.fast.md.
+name: Fast kernels
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  Gate:
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+        - { name: "Linux/arm64/GCC", os: ubuntu-24.04-arm, compiler: gcc }
+        - { name: "Linux/arm64/Clang", os: ubuntu-24.04-arm, compiler: clang }
+        - { name: "Linux/x86-64/GCC", os: ubuntu-24.04, compiler: gcc }
+        - { name: "Linux/x86-64/Clang", os: ubuntu-24.04, compiler: clang }
+        - { name: "macOS/arm64/Clang", os: macos-15, compiler: clang }
+    env:
+      CC: ${{ matrix.config.compiler }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/xiph/opus.git
+          git fetch --no-tags upstream main
+      - name: Install tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool meson ninja-build
+      - name: Install tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install autoconf automake libtool meson ninja
+      - name: Build with autotools
+        run: |
+          ./autogen.sh
+          mkdir build-autotools
+          cd build-autotools
+          ../configure --enable-custom-modes --enable-dred --enable-osce | tee configure.txt
+          grep -q "Fast kernels: .* yes" configure.txt
+          make -j 4
+      - name: Upstream's tests
+        run: make -C build-autotools check -j 4
+      - name: Gate
+        run: scripts/gate.sh --fuzz 20
+      - name: Logs of the gate
+        if: failure()
+        run: tail -n 40 build-gate/*.log build-gate/log/* || true
+
+  NotCovered:
+    # what the kernels do not cover must still build as upstream does
+    name: Without the kernels
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/xiph/opus.git
+          git fetch --no-tags upstream main
+      - name: Upstream's files
+        run: python3 scripts/check-upstream-files.py
+      - name: Build and test with --disable-fast and in fixed point
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool
+          ./autogen.sh
+          for options in "--disable-fast" "--enable-fixed-point"; do
+            rm -rf build-plain
+            mkdir build-plain
+            (cd build-plain && ../configure $options | tee configure.txt && grep -q "Fast kernels: .* no" configure.txt &&
+              make -j 4 && make check -j 4)
+          done
