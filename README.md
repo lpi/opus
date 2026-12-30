@@ -1,9 +1,74 @@
-# libopus with faster arm64 and x86-64 code
+# FastOpus
 
-This is a fork of [xiph/opus](https://github.com/xiph/opus). It follows
-upstream's main branch and replaces the functions that take most of the CPU
-time with NEON, AVX2 and AVX-512 versions. The API, the bitstream and the
-features are upstream's. It is not an official release of Xiph.Org.
+FastOpus is a faster version of [libopus](https://github.com/xiph/opus), the
+reference encoder and decoder for the Opus audio codec. It replaces the
+functions that take most of the CPU time with NEON, AVX2 and AVX-512 versions.
+The API, the bitstream and the features are upstream's, so it is a drop-in
+replacement: the library is still called `libopus`.
+
+Compared with Opus 1.6.1 on an AWS Graviton 4 and an Intel Xeon with AVX-512, at
+the default complexity:
+
+- **Voice:** encoding is 2.1 to 3.6 times as fast, and decoding 1.8 to 3.1 times
+  (wideband 4.5 to 5.5, for a special reason given below).
+- **Music:** little changes. Encoding is 1.13 times as fast on the Graviton 4 and
+  **slower on the Xeon (0.89)**; decoding is 1.07 times as fast on both.
+- **Output:** the same as from upstream's C code, bit for bit. A normal build of
+  upstream uses SIMD code that can round differently in the last bits;
+  [details below](#the-same-output-as-upstreams-c-code).
+
+FastOpus is a fork that follows xiph/opus main. It is not an official release of
+Xiph.Org.
+
+## Benchmarks
+
+Speed against **unmodified Opus 1.6.1 with its own SIMD code and run-time CPU
+detection in use**, both built with the options of the Debian package and GCC
+13.3. One 20 ms frame after the other on one core; 2.00 means that 1.6.1 takes
+twice as long, and below 1 FastOpus is slower.
+
+| Job | Graviton 4 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 only |
+|---|--:|--:|--:|
+| encode, voice call, 48 kHz mono, 24 kb/s, FEC | 3.06 | 3.05 | 2.32 |
+| encode, voice call, 48 kHz mono, 32 kb/s, FEC | 2.56 | 2.48 | 2.01 |
+| encode, voice call, 48 kHz mono, 32 kb/s, FEC, complexity 5 | 1.34 | 1.13 | 1.11 |
+| encode, voice call, 48 kHz mono, 32 kb/s, FEC, complexity 10 | 2.56 | 2.49 | 2.02 |
+| encode, wideband voice, 16 kHz mono, 16 kb/s | 3.58 | 3.04 | 2.49 |
+| encode, wideband voice, 16 kHz mono, 20 kb/s | 3.59 | 3.07 | 2.55 |
+| encode, group voice chat, 48 kHz mono, 64 kb/s | 2.29 | 2.09 | 1.81 |
+| encode, music, 48 kHz stereo, 128 kb/s | 1.13 | 0.89 | 0.89 |
+| encode, music, 48 kHz stereo, 128 kb/s, complexity 10 | 1.13 | 0.89 | 0.89 |
+| decode, voice call, 24 kb/s | 3.11 | 3.03 | 2.96 |
+| decode, voice call, 32 kb/s | 2.05 | 1.99 | 1.97 |
+| decode, wideband voice, 20 kb/s | 5.53 | 4.51 | 4.21 |
+| decode, group voice chat, 64 kb/s | 1.86 | 1.82 | 1.80 |
+| decode, music, 48 kHz stereo, 128 kb/s | 1.07 | 1.07 | 1.08 |
+| decode, voice call, 32 kb/s, 5 % loss, classic concealment | 2.01 | 1.97 | 1.94 |
+| decode, voice call, 32 kb/s, 5 % loss, FEC | 2.04 | 2.00 | 1.97 |
+
+Graviton 4 is an Arm Neoverse-V2, the Xeon a Sapphire Rapids (AWS c7i.2xlarge).
+Complexity is 9, the library's default, where nothing else is said.
+
+What to know about these figures:
+
+- **Live calls:** with one frame every 20 ms the gain is about the same on the
+  Graviton 4 and smaller on the Xeon. Encoding a 32 kb/s voice call is then 2.50
+  and 1.76 times as fast.
+- **Wideband decoding** stands out because a build with OSCE calculates the
+  input of the neural speech enhancement also when the decoder complexity is too
+  low to use it, and FastOpus leaves that out. Without OSCE in the build (the
+  Homebrew recipe on an Apple M4 Pro) that job is 2.7 times as fast.
+- **Music encoding on x86-64** is slower mainly because upstream's SSE2 search
+  for the CELT pulses rounds differently from its C code, so it cannot be used
+  here.
+- **Music decoding on arm64** is slower than with upstream's current main in some
+  builds (0.88 in the CMake build on the Graviton 4). Main has got a NEON inverse
+  MDCT since 1.6.1, whose rounding is not that of the C code.
+
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the times, the comparison with
+upstream's main branch, other build options, an Apple M4 Pro, the neural
+features and DRED, the method and all exact versions. `scripts/bench.sh`
+repeats the measurement.
 
 ## The same output as upstream's C code
 
@@ -100,51 +165,6 @@ touch a file this fork changes too.
 New code is in files of its own. The edits in upstream's files are behind
 macros, and `scripts/check-upstream-files.py` checks that without them every
 file is upstream's text.
-
-## Speed
-
-Compared with **unmodified release 1.6.1 built as the Debian package is, with
-its own SIMD code and run-time CPU detection in use**. The fork is built with
-the same options. A 20 ms frame at a time, one after the other, on one core;
-1.50 means that 1.6.1 takes 1.5 times as long.
-
-Over the ordinary voice and music jobs the fork is 1.07 to 5.53 times as fast
-as 1.6.1 on an AWS Graviton 4 (Neoverse-V2), and 0.89 to 4.51 times on an Intel
-Xeon Platinum 8488C (Sapphire Rapids, AWS c7i.2xlarge), or 0.89 to 4.21 times
-there without AVX-512. Music gains least. Encoding music on the Xeon is slower
-than with 1.6.1, mainly because upstream's SSE2 search for the CELT pulses
-rounds differently from its C code, so it cannot be used here. The largest
-figure, decoding wideband voice, has a special reason: a build with OSCE
-calculates the input of the neural speech enhancement for 16 kHz SILK frames
-also when the decoder complexity is too low to use it, and the fork leaves that
-out. Without OSCE in the build (the Homebrew recipe on an Apple M4 Pro) that
-job is 2.7 times as fast. With one frame every 20 ms, as in a live call, the
-gain is about the same on the Graviton 4 and smaller on the Xeon (encoding a 32
-kb/s voice call: 2.50 and 1.76).
-
-| Job | Graviton 4 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 only |
-|---|--:|--:|--:|
-| encode, voice call, 48 kHz mono, 24 kb/s, FEC | 3.06 | 3.05 | 2.32 |
-| encode, voice call, 48 kHz mono, 32 kb/s, FEC | 2.56 | 2.48 | 2.01 |
-| encode, voice call, 48 kHz mono, 32 kb/s, FEC, complexity 5 | 1.34 | 1.13 | 1.11 |
-| encode, voice call, 48 kHz mono, 32 kb/s, FEC, complexity 10 | 2.56 | 2.49 | 2.02 |
-| encode, wideband voice, 16 kHz mono, 16 kb/s | 3.58 | 3.04 | 2.49 |
-| encode, wideband voice, 16 kHz mono, 20 kb/s | 3.59 | 3.07 | 2.55 |
-| encode, group voice chat, 48 kHz mono, 64 kb/s | 2.29 | 2.09 | 1.81 |
-| encode, music, 48 kHz stereo, 128 kb/s | 1.13 | 0.89 | 0.89 |
-| encode, music, 48 kHz stereo, 128 kb/s, complexity 10 | 1.13 | 0.89 | 0.89 |
-| decode, voice call, 24 kb/s | 3.11 | 3.03 | 2.96 |
-| decode, voice call, 32 kb/s | 2.05 | 1.99 | 1.97 |
-| decode, wideband voice, 20 kb/s | 5.53 | 4.51 | 4.21 |
-| decode, group voice chat, 64 kb/s | 1.86 | 1.82 | 1.80 |
-| decode, music, 48 kHz stereo, 128 kb/s | 1.07 | 1.07 | 1.08 |
-| decode, voice call, 32 kb/s, 5 % loss, classic concealment | 2.01 | 1.97 | 1.94 |
-| decode, voice call, 32 kb/s, 5 % loss, FEC | 2.04 | 2.00 | 1.97 |
-
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the times, the comparison with
-upstream's main branch, other build options, an Apple M4 Pro, the neural
-features and DRED, the method and all exact versions. `scripts/bench.sh`
-repeats the measurement.
 
 ## Licence
 

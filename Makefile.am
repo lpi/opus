@@ -372,7 +372,7 @@ endif
 
 
 EXTRA_DIST = opus.pc.in \
-             README.fast.md \
+             README.md \
              docs/BENCHMARKS.md \
              scripts/bench.sh \
              scripts/bench/bench.c \

@@ -29,7 +29,7 @@
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 # The fork's own checks: build, upstream's tests, and the comparison with
-# upstream's C code (scripts/gate.sh). See README.fast.md.
+# upstream's C code (scripts/gate.sh). See README.md.
 name: Fast kernels
 
 on: [push, pull_request]

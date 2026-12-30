@@ -28,7 +28,7 @@
 # NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-# The fast kernels of this fork: see README.fast.md and celt/fast_target.h.
+# The fast kernels of this fork: see README.md and celt/fast_target.h.
 
 # Sets OPUS_FAST_TARGET to arm64, x86_64 or, if the kernels do not cover the
 # target, the compiler or the options, to nothing.

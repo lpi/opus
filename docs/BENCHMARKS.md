@@ -1,4 +1,4 @@
-# Benchmarks
+# FastOpus benchmarks
 
 Measured on 2026-12-29 and 2026-12-30 with `scripts/bench.sh`. Every
 comparison is with unmodified code of xiph/opus that has its own SIMD code and
@@ -44,7 +44,7 @@ of itself.
 
 The last column says whether the output of the fork, packets or samples, was the
 same as that of the two baselines. This fork gives the output of upstream's C
-code (see [README.fast.md](../README.fast.md)), and the baselines are not built
+code (see [README.md](../README.md)), and the baselines are not built
 from the C code alone, so it need not be. Where it differs from main, upstream's
 SIMD code (or, with GCC on arm64, the optimisation level) rounds differently
 from the C code. The output of main itself differs from that of 1.6.1 in these
@@ -101,7 +101,7 @@ with CMake. DRED is off in the packages, so the jobs with DRED use a second set
 of builds with `--enable-dred` (`-DOPUS_DRED=ON`) on all sides.
 
 With GCC on arm64 the build files of the fork add `-O3 -fno-lto` for the library
-([README.fast.md](../README.fast.md) says why), so in the Debian recipe the fork
+([README.md](../README.md) says why), so in the Debian recipe the fork
 is compiled with `-O3` there and the baselines with Debian's `-O2`. In the CMake
 recipe all are `-O3`.
 
